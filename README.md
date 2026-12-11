@@ -5,13 +5,34 @@
   <img src=".github/assets/sunbird-light.svg" width="88" alt="">
 </picture>
 
-# Sunbird
+# SunBirdnuZa
 
-A client modification and plugin platform for Discord Phoenix.
+Fork de [Sunbird](https://github.com/sunbird-tools/sunbird) para **Discord Phoenix** (el cliente nativo en Rust de Discord).
 
-[sunbird.tools](https://sunbird.tools/) · [Discord](https://discord.gg/HuJbSbZctZ) · [Plugin API](crates/runtime/phoenix.d.ts) · [License](LICENSE)
+[Releases](https://github.com/MManuZa/SunBirdnuZa/releases/latest) · [Sunbird original](https://sunbird.tools/) · [Plugin API](crates/runtime/phoenix.d.ts) · [License](LICENSE)
 
 </div>
+
+## ¿Qué cambia respecto a Sunbird original?
+
+Es **el mismo Sunbird** (mismo runtime de plugins, ajustes dentro de Discord, temas y compatibilidad), pero pensado para usarse en Windows **sin tener dos Discords instalados ni una app aparte**:
+
+- **Parchea tu instalación oficial de Discord** (`%LOCALAPPDATA%\Discord\phoenix-<version>`), en lugar de requerir una instalación separada en `DiscordPhoenix`.
+- **Un único `.exe` portátil**: `Sunbird.exe` ya trae `phoenix.dll` embebido en el ejecutable, así que no necesitas descargar archivos adicionales ni usar la consola.
+- **Usa el mismo acceso directo de siempre**: al instalar, parchea los accesos directos originales de Discord (barra de tareas, escritorio, menú inicio e inicio de Windows) manteniendo su ícono original. Cuando abras Discord desde la barra de tareas, se iniciará ya con Sunbird inyectado.
+- **Desinstalación limpia desde la interfaz**: el mismo `.exe` incluye la opción de desinstalar para restaurar todos los accesos directos originales de Discord y eliminar Sunbird.
+
+## Instalación y uso (Windows)
+
+1. Descarga `Sunbird.exe` desde la sección de [Releases](https://github.com/MManuZa/SunBirdnuZa/releases/latest).
+2. Ejecuta `Sunbird.exe` (doble clic) y elige una opción:
+   - **Instalar y parchear Discord**: extrae `phoenix.dll` en `%LOCALAPPDATA%\Sunbird`, parchea los accesos directos de Discord, cierra Discord si está abierto, inyecta Sunbird y te muestra si se parcheó con éxito. A partir de ahí, abre Discord normalmente desde la barra de tareas.
+   - **Solo inyectar e iniciar Discord ahora**: cierra Discord si está abierto, inyecta Sunbird para esa sesión y confirma el resultado.
+   - **Desinstalar Sunbird**: cierra Discord, restaura los accesos directos originales de Discord y elimina Sunbird.
+
+> **Nota sobre compilación**: si quieres compilar el `.exe` todo-en-uno desde el código fuente, compila primero `phoenix-loader` en release y luego compila `phoenix-inject` definiendo `SUNBIRD_EMBED_DLL` con la ruta a `phoenix.dll`.
+
+---
 
 Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Underneath is a sandboxed TypeScript runtime with its own typed plugin API.
 

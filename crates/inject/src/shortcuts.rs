@@ -282,13 +282,23 @@ fn init_com() -> misstep::Result<()> {
    )
 }
 
-/// Every shortcut in the Start Menu, on the Desktop and pinned to the taskbar.
+/// Every shortcut in the Start Menu (including one level of subfolders like
+/// `Discord Inc`), on the Desktop, and pinned to the taskbar.
 fn links() -> misstep::Result<Vec<PathBuf>> {
-   let folders = [
-      known_folder(&FOLDER_PROGRAMS)?,
+   let programs = known_folder(&FOLDER_PROGRAMS)?;
+   let mut folders = vec![
+      programs.clone(),
       known_folder(&FOLDER_DESKTOP)?,
       known_folder(&FOLDER_USER_PINNED)?.join("TaskBar"),
    ];
+   if let Ok(entries) = fs::read_dir(&programs) {
+      for entry in entries.flatten() {
+         let path = entry.path();
+         if path.is_dir() {
+            folders.push(path);
+         }
+      }
+   }
    Ok(folders
       .iter()
       .filter_map(|folder| fs::read_dir(folder).ok())
@@ -381,6 +391,15 @@ impl Shortcut {
       )
    }
 
+   fn set_arguments(&self, args: &str) -> misstep::Result<()> {
+      let args = wide(args);
+      // SAFETY: a live `IShellLinkW` and a NUL-terminated string.
+      check(
+         unsafe { (self.link.vtable::<ShellLink>().set_arguments)(self.link.0, args.as_ptr()) },
+         "SetArguments",
+      )
+   }
+
    fn set_icon(&self, icon: &Path) -> misstep::Result<()> {
       let icon = wide(icon);
       // SAFETY: a live `IShellLinkW` and a NUL-terminated string.
@@ -434,4 +453,127 @@ fn repair_icon(shortcut: &Path, launcher: &Path, icon: &Path) -> misstep::Result
 
 fn until_nul(units: &[u16]) -> &[u16] {
    &units[..units.iter().position(|&unit| unit == 0).unwrap_or(units.len())]
+}
+
+/// Whether `target` is Discord's executable in `app`, or the channel root stub
+/// (`<root>\Discord.exe`, `<root>\Update.exe`, etc.).
+fn is_discord_target(app: &Path, target: &Path) -> bool {
+   if crate::discord::is_client(app, target) {
+      return true;
+   }
+   let Some(root) = crate::channel::root(app) else {
+      return false;
+   };
+   let Some(parent) = target.parent() else {
+      return false;
+   };
+   if !same_path(parent, root) {
+      return false;
+   }
+   let Some(name) = target.file_name().and_then(OsStr::to_str) else {
+      return false;
+   };
+   matches!(
+      name.to_ascii_lowercase().as_str(),
+      "discord.exe" | "update.exe" | "discordcanary.exe" | "discordptb.exe" | "discorddevelopment.exe"
+   )
+}
+
+fn discord_icon(app: &Path) -> PathBuf {
+   if let Some(root) = crate::channel::root(app) {
+      let ico = root.join("app.ico");
+      if ico.is_file() {
+         return ico;
+      }
+   }
+   crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"))
+}
+
+/// Removes standalone `Sunbird*.lnk` shortcuts from Desktop and Start Menu so
+/// Sunbird does not show up as a separate app.
+pub fn remove_sunbird_shortcuts() {
+   if let Ok(programs) = known_folder(&FOLDER_PROGRAMS) {
+      let _ = fs::remove_file(programs.join("Sunbird.lnk"));
+      let _ = fs::remove_file(programs.join("Sunbird (access gate only).lnk"));
+   }
+   if let Ok(desktop) = known_folder(&FOLDER_DESKTOP) {
+      let _ = fs::remove_file(desktop.join("Sunbird.lnk"));
+   }
+}
+
+/// Retargets Discord's own shortcuts (Desktop, Start Menu, TaskBar pinned) to
+/// `launcher --launch` while preserving Discord's icon. Returns the number of
+/// shortcuts updated (or already patched).
+pub fn patch_discord(app: &Path, launcher: &Path) -> misstep::Result<usize> {
+   remove_sunbird_shortcuts();
+   init_com()?;
+   let icon = discord_icon(app);
+   let mut count = 0;
+   for lnk in discord_links()? {
+      let Ok(sc) = Shortcut::load(&lnk) else {
+         continue;
+      };
+      if is_discord_target(app, &sc.target) || same_path(&sc.target, launcher) {
+         sc.set_target(launcher)?;
+         sc.set_arguments("--launch")?;
+         if sc.icon.as_os_str().is_empty() || !sc.icon.exists() {
+            sc.set_icon(&icon)?;
+         }
+         sc.save()?;
+         count += 1;
+      }
+   }
+   Ok(count)
+}
+
+/// Restores every Discord shortcut that points to `launcher` back to Discord's
+/// original executable and arguments.
+pub fn restore_discord(app: &Path, launcher: &Path) -> misstep::Result<usize> {
+   remove_sunbird_shortcuts();
+   init_com()?;
+   let (orig_target, orig_args) = if let Some(root) = crate::channel::root(app) {
+      let stub = root.join("Discord.exe");
+      if stub.is_file() {
+         (stub, "--processStart Discord.exe")
+      } else {
+         (
+            crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe")),
+            "",
+         )
+      }
+   } else {
+      (
+         crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe")),
+         "",
+      )
+   };
+   let icon = discord_icon(app);
+   let mut count = 0;
+   for lnk in discord_links()? {
+      let Ok(sc) = Shortcut::load(&lnk) else {
+         continue;
+      };
+      if same_path(&sc.target, launcher) {
+         sc.set_target(&orig_target)?;
+         sc.set_arguments(orig_args)?;
+         sc.set_icon(&icon)?;
+         sc.save()?;
+         count += 1;
+      }
+   }
+   Ok(count)
+}
+
+/// Returns how many Discord shortcuts currently point to `launcher`.
+pub fn patched_count(launcher: &Path) -> usize {
+   if init_com().is_err() {
+      return 0;
+   }
+   let Ok(list) = discord_links() else {
+      return 0;
+   };
+   list
+      .into_iter()
+      .filter(|lnk| Shortcut::load(lnk).is_ok_and(|sc| same_path(&sc.target, launcher)))
+      .count()
 }

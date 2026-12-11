@@ -26,6 +26,16 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 "#;
 
 fn main() {
+   println!("cargo:rustc-check-cfg=cfg(embedded_dll)");
+   println!("cargo:rerun-if-env-changed=SUNBIRD_EMBED_DLL");
+   if let Ok(path) = std::env::var("SUNBIRD_EMBED_DLL")
+      && !path.is_empty()
+      && std::path::Path::new(&path).is_file()
+   {
+      println!("cargo:rerun-if-changed={path}");
+      println!("cargo:rustc-cfg=embedded_dll");
+      println!("cargo:rustc-env=EMBEDDED_DLL_PATH={path}");
+   }
    winres::embed(
       winres::Kind::App,
       "sunbird.exe",

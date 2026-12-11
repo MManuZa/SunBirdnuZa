@@ -55,6 +55,7 @@ $SplitDir = if ($env:PHOENIX_SPLITS) { $env:PHOENIX_SPLITS } else { Join-Path (S
 function Find-Esbuild {
    if ($env:ESBUILD -and (Test-Path $env:ESBUILD)) { return $env:ESBUILD }
    $candidates = @(
+      (Join-Path (Split-Path $TargetDir -Parent) "npm\node_modules\@esbuild\win32-x64\esbuild.exe"),
       "$env:APPDATA\npm\node_modules\wrangler\node_modules\@esbuild\win32-x64\esbuild.exe",
       "$env:APPDATA\npm\node_modules\esbuild\esbuild.exe"
    )
@@ -72,6 +73,45 @@ function Forward-DebugShell {
    if ($Desktop) { return }
    adb start-server | Out-Null
    adb forward tcp:4242 tcp:4242 | Out-Null
+}
+
+function Find-DesktopDiscord {
+   $official = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app"
+   if ((Test-Path (Join-Path $official "discord_media.exe")) -or (Test-Path (Join-Path $official "discord-packaging.json"))) {
+      return @{
+         App  = $official
+         Data = (Join-Path $env:LOCALAPPDATA "DiscordPhoenix")
+      }
+   }
+   $candidates = @()
+   foreach ($ch in 'Discord', 'DiscordCanary', 'DiscordPTB', 'DiscordDevelopment') {
+      $root = Join-Path $env:LOCALAPPDATA $ch
+      if (-not (Test-Path (Join-Path $root "Update.exe"))) { continue }
+      Get-ChildItem $root -Directory -Filter "phoenix-*" -ErrorAction SilentlyContinue | ForEach-Object {
+         $app = $_.FullName
+         if ((Test-Path (Join-Path $app "discord_media.exe")) -or (Test-Path (Join-Path $app "discord-packaging.json"))) {
+            $verText = $_.Name.Substring("phoenix-".Length)
+            $parsed = $null
+            [void][version]::TryParse($verText, [ref]$parsed)
+            $candidates += [PSCustomObject]@{
+               App     = $app
+               Data    = (Join-Path $root "phoenix")
+               Version = if ($parsed) { $parsed } else { [version]"0.0.0.0" }
+            }
+         }
+      }
+   }
+   $best = $candidates | Sort-Object Version -Descending | Select-Object -First 1
+   if (-not $best) {
+      return @{
+         App  = $official
+         Data = (Join-Path $env:LOCALAPPDATA "DiscordPhoenix")
+      }
+   }
+   return @{
+      App  = $best.App
+      Data = $best.Data
+   }
 }
 
 # Desktop's shell is always on, so it wants the per-start token it writes
@@ -130,7 +170,8 @@ if ($Health) {
    exit 0
 }
 if ($ResetOnboarding) {
-   $conf = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\launcher.conf"
+   $discord = Find-DesktopDiscord
+   $conf = Join-Path $discord.Data "sunbird\launcher.conf"
    Remove-Item $conf -ErrorAction SilentlyContinue
    Write-Host "Removed $conf"
    if (-not $Desktop) { exit 0 }
@@ -145,7 +186,8 @@ if ($Sigscan) {
    # the newest one wins when several are there.
    # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so the
    # FileVersion string decides when it parses.
-   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe |
+   $discord = Find-DesktopDiscord
+   $exe = Get-Item (Join-Path $discord.App "*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe, DiscordPTB.exe |
       Sort-Object {
          $parsed = $null
          $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
@@ -250,12 +292,16 @@ if ($Desktop) {
             Copy-Item (Get-Command as.exe).Source $tools -Force
          }
          $env:PATH = "$tools;$env:PATH"
-         if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue) -and (Test-Path "C:\Program Files\Git\mingw64\bin\gcc.exe")) {
-            # Newer Git for Windows keeps gcc's libiconv and libwinpthread only
-            # beside cc1, so gcc.exe fails to start (0xc0000135) without it.
-            $env:PATH = "$env:PATH;C:\Program Files\Git\mingw64\bin"
-            Get-ChildItem "C:\Program Files\Git\mingw64\libexec\gcc\x86_64-w64-mingw32" -Directory -ErrorAction SilentlyContinue |
-               ForEach-Object { $env:PATH = "$env:PATH;$($_.FullName)" }
+         if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            if (Test-Path "E:\mingw64\bin\gcc.exe") {
+               $env:PATH = "$env:PATH;E:\mingw64\bin"
+            } elseif (Test-Path "C:\Program Files\Git\mingw64\bin\gcc.exe") {
+               # Newer Git for Windows keeps gcc's libiconv and libwinpthread only
+               # beside cc1, so gcc.exe fails to start (0xc0000135) without it.
+               $env:PATH = "$env:PATH;C:\Program Files\Git\mingw64\bin"
+               Get-ChildItem "C:\Program Files\Git\mingw64\libexec\gcc\x86_64-w64-mingw32" -Directory -ErrorAction SilentlyContinue |
+                  ForEach-Object { $env:PATH = "$env:PATH;$($_.FullName)" }
+            }
          }
          # wasm-opt for the plugin bundler.
          $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
@@ -278,19 +324,20 @@ if ($Desktop) {
       $env:ESBUILD = Find-Esbuild
       node web/tools/bundle-plugins.ts
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      $pluginDir = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\plugins"
+      $discord = Find-DesktopDiscord
+      $pluginDir = Join-Path $discord.Data "sunbird\plugins"
       New-Item -ItemType Directory -Force $pluginDir | Out-Null
       (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
          Where-Object { $_.name -ne "example" } |
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -like "*DiscordPhoenix*" } |
+         Get-Process Discord, DiscordDevelopment, DiscordCanary, DiscordPTB -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and ($_.Path -like "$($discord.App)\*") } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500
          $outDir = Join-Path $TargetDir $profileName
-         $injectArgs = @()
+         $injectArgs = @("--discord", $discord.App)
          if ($NoRuntime) { $injectArgs += "--no-runtime" }
          # The debug shell otherwise waits for DevTools to open; -Eval and friends need it.
          $env:SUNBIRD_DEVTOOLS = "1"
