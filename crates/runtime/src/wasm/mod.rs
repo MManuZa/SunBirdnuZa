@@ -1230,6 +1230,9 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      if let Some(platform) = crate::platform() {
+         platform.set_channel_sidebar_rows(&self.shared.name, &[]);
+      }
       crate::native::unload(&self.shared.name);
    }
 
@@ -1253,6 +1256,9 @@ impl Plugin {
       drop(state);
       if let Lifecycle::Running { session, .. } = old {
          session.close();
+      }
+      if let Some(platform) = crate::platform() {
+         platform.set_channel_sidebar_rows(&self.shared.name, &[]);
       }
       crate::native::unload(&self.shared.name);
    }

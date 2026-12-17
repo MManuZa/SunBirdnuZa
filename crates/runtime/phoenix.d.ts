@@ -1815,10 +1815,43 @@ declare namespace Phoenix {
     imageShape?: "circle" | "square";
   }
 
+  type ChannelSidebarRowKind = "text" | "voice" | "stage" | "announcement" | "forum" | "media" | "category";
+
+  /// One injected sidebar row. A hidden voice or stage channel carries its call members so they
+  /// draw under it, like the call's own members.
+  interface ChannelSidebarRow {
+    kind: ChannelSidebarRowKind;
+    /// Display label for the row (defaults to "No Access" when omitted or empty).
+    label?: string;
+    /// Channel id passed to the optional `onPress` callback when this row is clicked.
+    channelId?: string;
+    /// Optional hidden indicator badge: "lock" (default), "hidden" (muted eye), or "none".
+    badge?: "lock" | "hidden" | "none";
+    /// Whether to display the connected user count next to the badge (default true).
+    showCount?: boolean;
+    /// Connected voice/stage users to draw underneath this row.
+    participants?: { userId: string; name: string; avatar?: string }[];
+  }
+
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /// Replaces this plugin's injected sidebar rows on supported Windows builds, and does nothing
+    /// elsewhere. Rows share the channel list's scroll position and are scoped to a rendered
+    /// channel. Pass an empty array to remove the rows. Optional `onPress` is called with the
+    /// row's `channelId` when a clickable row is pressed.
+    setChannelSidebarRows(
+      anchors: {
+        channelId: string;
+        /// Used in order if the primary channel is absent from the native list.
+        fallbackChannelIds?: string[];
+        before?: ChannelSidebarRow[];
+        /// Rows anchored to a voice or stage channel go before its header to keep the native group together.
+        after?: ChannelSidebarRow[];
+      }[],
+      onPress?: (channelId: string) => void,
+    ): void;
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
     /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
     /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.

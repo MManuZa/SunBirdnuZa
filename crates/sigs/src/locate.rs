@@ -2131,6 +2131,35 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "channel sidebar rows",
+      families: DESKTOP,
+      run:      |ix| {
+         let heights = match channel::channel_list_heights(ix) {
+            Ok(heights) => heights,
+            Err(err) if err == channel::WINDOWS_ONLY => return Ok(err),
+            Err(err) => return Err(err),
+         };
+         let row = channel::channel_row(ix)?;
+         let ui = gpui::gpui(ix)?;
+         let conversions = channel::channel_row_conversions(ix, &row, ui.div_into_any)?;
+         Ok(format!(
+            "{:?} collect {:#x} (item_height {:x?}, channels +{:#x}, id +{:#x}, type +{:#x}, cat {}, row_size {:#x}), render {:#x} (any={}, {} sites)",
+            heights.kind,
+            heights.collect_site,
+            heights.item_height,
+            heights.channels,
+            heights.channel_id,
+            heights.channel_type,
+            heights.category_tag,
+            heights.row_size_site,
+            conversions.render,
+            conversions.returns_any,
+            conversions.sites.len(),
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "channel row",
       families: DESKTOP,
       run:      |ix| {

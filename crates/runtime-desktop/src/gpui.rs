@@ -433,6 +433,78 @@ const POSITION_ABSOLUTE: u8 = 1;
 /// GPUI never reads or frees.
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(element_press as *const c_void);
 
+/// Opens the profile of the member whose id rides in the press listener's data
+/// pointer, like [`PRESS_VTBL`] but without an action to look up.
+#[cfg(windows)]
+static PROFILE_VTBL: RcFnVtbl = RcFnVtbl::zst(profile_press as *const c_void);
+
+/// Dispatches a press on an injected hidden channel row whose channel id rides
+/// in the press listener's data pointer.
+#[cfg(windows)]
+static CHANNEL_ROW_VTBL: RcFnVtbl = RcFnVtbl::zst(channel_row_press as *const c_void);
+
+/// Opens `user`'s profile through Discord's own route for it.
+#[cfg(windows)]
+fn open_profile(user: u64) -> bool {
+   let Ok(exe) = std::env::current_exe() else {
+      return false;
+   };
+   let url = format!("discord://-/users/{user}");
+   std::thread::Builder::new()
+      .name("sunbird-profile".to_owned())
+      .spawn(move || {
+         match std::process::Command::new(&exe)
+            .arg("--url")
+            .arg("--")
+            .arg(&url)
+            .status()
+         {
+            Ok(status) if !status.success() => log::warn!("profile: exit {status}"),
+            Ok(_) => {},
+            Err(err) => log::warn!("profile: {err}"),
+         }
+      })
+      .is_ok()
+}
+
+#[cfg(windows)]
+unsafe fn profile_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+         let user = data as u64;
+         if user >= crate::members::MIN_SNOWFLAKE {
+            let _ = open_profile(user);
+         }
+      }
+   });
+}
+
+#[cfg(windows)]
+unsafe fn channel_row_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+         let channel = data as u64;
+         if channel >= crate::members::MIN_SNOWFLAKE {
+            crate::channel_sidebar_rows::press_row(channel);
+         }
+      }
+   });
+}
+
 pub const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
@@ -2751,15 +2823,24 @@ pub const fn icon_px(font_px: f32) -> f32 {
 /// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
 /// gaps follow Discord's zoom.
 fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
-   let size = icon_px(font_px);
-   let icon_size = zoomed(size);
+   inline_row_sized(b, pieces, font_px, weight, icon_px(font_px))
+}
+
+fn inline_row_sized(
+   b: &Builder,
+   pieces: &[Piece],
+   font_px: f32,
+   weight: Option<f32>,
+   icon_size_px: f32,
+) -> RawDiv {
+   let icon_size = zoomed(icon_size_px);
    let mut row = b.h_row_gap(zoomed(4.0), false);
    for piece in pieces {
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut icons = b.h_row_gap(zoomed(2.0), false);
          for icon in &piece.icons {
-            let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
+            let radius = zoomed(f32::from(icon.radius).min(icon_size_px / 2.0));
             let image = icon
                .uri
                .as_deref()
@@ -2875,6 +2956,154 @@ pub fn wrap_with_rows(
    }
    for pieces in rows {
       outer = b.push_div(outer, inline_row_weighted(&b, pieces, font_px, weight));
+   }
+   b.write_any(outer, sret);
+   true
+}
+
+/// One injected sidebar row: the pieces to draw, optional trailing badge pieces,
+/// the avatar a call member row draws ahead of them, optional clickable user or
+/// channel id, whether it breaks a category, and its height in pixels.
+#[cfg(windows)]
+pub struct RowRender {
+   pub pieces:   Vec<Piece>,
+   pub trailing: Vec<Piece>,
+   pub avatar:   Option<String>,
+   /// The member a press on this row opens, `None` for channel/inert rows.
+   pub user:     Option<u64>,
+   /// The hidden channel a press on this row inspects, `None` for inert/member rows.
+   pub channel:  Option<u64>,
+   pub category: bool,
+   pub height:   f32,
+}
+
+/// Adds plugin rows around a native channel element. The viewport height is set separately.
+#[cfg(windows)]
+pub fn wrap_with_channel_rows(
+   sret: *mut RawAnyElement,
+   anchor: u64,
+   rows: &[RowRender],
+   before: usize,
+   anchor_height: f32,
+) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   if sym.div_push_any.is_none() || sym.str_into_any.is_none() || rows.is_empty() {
+      return false;
+   }
+   let b = Builder::new(sym);
+   let mut slot = b.raw_div();
+   b.style_div(&mut slot, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.min_size[1], gpui_px(anchor_height));
+   });
+   // SAFETY: takes ownership of the initialized element from its return slot.
+   let mut original = unsafe { ptr::read(sret) };
+   if !b.push_any(&mut slot, &mut original) {
+      // SAFETY: a failed push left the original available to restore.
+      unsafe { ptr::write(sret, original) };
+      return false;
+   }
+   let mut outer = b.v_stack(0.0);
+   b.style_div(&mut outer, |s| {
+      let extra_height = rows.iter().map(|row| row.height).sum::<f32>();
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.min_size[1], gpui_px(anchor_height + extra_height));
+   });
+   let palette = crate::mana_theme::sunbird_palette();
+   let hover = crate::mana_theme::color_to_hsla(palette.row_hover, None);
+   let mut slot = Some(slot);
+   for (index, row_render) in rows.iter().enumerate() {
+      if index == before
+         && let Some(original) = slot.take()
+      {
+         outer = b.push_div(outer, original);
+      }
+      let participant = row_render.avatar.is_some() || row_render.user.is_some();
+      let mut row = if participant {
+         let mut row = b.h_row(8.0, false);
+         if let Some(avatar) = &row_render.avatar
+            && let Some(mut image) = image_any(avatar, 24.0, 24.0, 12.0)
+         {
+            b.push_any(&mut row, &mut image);
+         }
+         let name = inline_row_sized(&b, &row_render.pieces, 14.0, Some(500.0), 24.0);
+         b.push_div(row, name)
+      } else if !row_render.trailing.is_empty() {
+         const OVERFLOW_HIDDEN: u8 = 2;
+         let mut row = b.h_row(6.0, true);
+         let mut main = inline_row_sized(
+            &b,
+            &row_render.pieces,
+            if row_render.category { 13.0 } else { 15.0 },
+            Some(500.0),
+            18.0,
+         );
+         b.style_div(&mut main, |s| {
+            s.length(s.at.min_size[0], gpui_px(0.0));
+            s.float(s.at.flex_shrink, 1.0);
+            s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+         });
+         let mut end = inline_row_sized(&b, &row_render.trailing, 13.0, Some(500.0), 15.0);
+         b.style_div(&mut end, |s| s.float(s.at.flex_shrink, 0.0));
+         row = b.push_div(row, main);
+         b.push_div(row, end)
+      } else {
+         inline_row_sized(
+            &b,
+            &row_render.pieces,
+            if row_render.category { 13.0 } else { 15.0 },
+            Some(500.0),
+            18.0,
+         )
+      };
+      let inner_height = if row_render.category {
+         row_render.height
+      } else {
+         (row_render.height - 2.0).max(1.0)
+      };
+      b.style_div(&mut row, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.length(s.at.size[1], gpui_px(inner_height));
+         s.length(
+            s.at.padding[3],
+            gpui_px(if participant {
+               28.0
+            } else if row_render.category {
+               6.0
+            } else {
+               8.0
+            }),
+         );
+         s.length(s.at.padding[1], gpui_px(8.0));
+         s.lengths(&s.at.corner_radii, gpui_px(6.0));
+         s.lengths(&s.at.gap, gpui_px(6.0));
+      });
+      if !row_render.category {
+         hover_background(&mut row, &format!("sunbird-channel-row-{anchor}-{index}"), hover);
+      }
+      if let Some(user) = row_render.user {
+         b.style_div(&mut row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+         crate::modal::listen_mouse_down(&mut row, user as *mut u8, &PROFILE_VTBL);
+      } else if let Some(channel) = row_render.channel {
+         b.style_div(&mut row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+         crate::modal::listen_mouse_down(&mut row, channel as *mut u8, &CHANNEL_ROW_VTBL);
+      }
+      let mut inset = b.v_stack(0.0);
+      b.style_div(&mut inset, |s| {
+         const JUSTIFY_CENTER: u8 = 4;
+         s.length(s.at.size[0], W_FULL);
+         s.length(s.at.size[1], gpui_px(row_render.height));
+         s.float(s.at.flex_shrink, 0.0);
+         s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(8.0));
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+      });
+      inset = b.push_div(inset, row);
+      outer = b.push_div(outer, inset);
+   }
+   if let Some(original) = slot {
+      outer = b.push_div(outer, original);
    }
    b.write_any(outer, sret);
    true

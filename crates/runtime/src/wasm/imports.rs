@@ -59,6 +59,10 @@ use crate::{
    ProgressSpec,
    Setting,
    ShortcutSpec,
+   SidebarAnchor,
+   SidebarKind,
+   SidebarPerson,
+   SidebarRow,
    Tweak,
    UiRefusal,
    discord::{
@@ -2833,6 +2837,44 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::FolderIcon(id))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn set_channel_sidebar_rows(&mut self, anchors: Vec<ui::SidebarAnchor>) {
+      let Some(platform) = crate::platform() else {
+         return;
+      };
+      let anchors = anchors
+         .into_iter()
+         .map(|anchor| {
+            let map_row = |row: ui::SidebarRow| SidebarRow {
+               kind:         match row.kind {
+                  ui::SidebarKind::Text => SidebarKind::Text,
+                  ui::SidebarKind::Voice => SidebarKind::Voice,
+                  ui::SidebarKind::Stage => SidebarKind::Stage,
+                  ui::SidebarKind::Announcement => SidebarKind::Announcement,
+                  ui::SidebarKind::Forum => SidebarKind::Forum,
+                  ui::SidebarKind::Media => SidebarKind::Media,
+                  ui::SidebarKind::Category => SidebarKind::Category,
+               },
+               participants: row
+                  .participants
+                  .into_iter()
+                  .map(|person| SidebarPerson {
+                     user:   person.user,
+                     name:   person.name,
+                     avatar: person.avatar.filter(|u| web_url(u) && self.plugin.permissions.image(u)),
+                  })
+                  .collect(),
+            };
+            SidebarAnchor {
+               channel:  anchor.channel,
+               fallback: anchor.fallback,
+               before:   anchor.before.into_iter().map(map_row).collect(),
+               after:    anchor.after.into_iter().map(map_row).collect(),
+            }
+         })
+         .collect::<Vec<_>>();
+      platform.set_channel_sidebar_rows(&self.plugin.name, &anchors);
    }
 
    fn add_message_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {

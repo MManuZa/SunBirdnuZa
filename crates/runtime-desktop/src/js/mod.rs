@@ -149,6 +149,9 @@ pub struct Desktop<'js> {
    pub user_panel_buttons: RefCell<Vec<ui::UserPanelPress<'js>>>,
    /// `phoenix.commands.register` commands by lowercase name.
    pub commands:         RefCell<HashMap<String, Registered<'js>>>,
+   /// `phoenix.ui.setChannelSidebarRows` click callbacks by plugin name.
+   #[cfg(windows)]
+   pub sidebar_row_press: RefCell<HashMap<String, Function<'js>>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -199,6 +202,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    drop(list);
 
    unload_server_tooltips(&registry, name);
+   #[cfg(windows)]
+   {
+      registry.sidebar_row_press.borrow_mut().remove(name);
+      crate::channel_sidebar_rows::unload(name);
+   }
 
    for place in [Place::Members, Place::Headers, Place::Channels] {
       let mut decorations = registry.decorations(place).borrow_mut();
