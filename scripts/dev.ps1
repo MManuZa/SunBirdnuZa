@@ -69,6 +69,7 @@ function Get-WinTools {
 function Find-Esbuild {
    if ($env:ESBUILD -and (Test-Path $env:ESBUILD)) { return $env:ESBUILD }
    $candidates = @(
+      "E:\phoenix-build\npm\node_modules\@esbuild\win32-x64\esbuild.exe",
       "$env:APPDATA\npm\node_modules\wrangler\node_modules\@esbuild\win32-x64\esbuild.exe",
       "$env:APPDATA\npm\node_modules\esbuild\esbuild.exe"
    )
@@ -97,6 +98,7 @@ function Get-DebugHeaders {
    # channel install. Take the most recently written, which is the live one.
    $roots = @("DiscordPhoenix\sunbird")
    foreach ($ch in 'Discord', 'DiscordCanary', 'DiscordPTB', 'DiscordDevelopment') {
+      $roots += "$ch-PhoenixData\sunbird"
       $roots += "$ch\phoenix\sunbird"
    }
    $tokenFile = $roots |
@@ -159,10 +161,15 @@ function Get-Phoenix {
                if ([version]::TryParse($text, [ref]$parsed)) { $parsed } else { $_.VersionInfo.FileVersionRaw }
             }, Name | Select-Object -Last 1 -ExpandProperty FullName
       }
+      $movedData = "$root-PhoenixData"
       return [pscustomobject]@{
          App     = $app
          Exe     = $exe
-         Home    = if ($channel) { Join-Path $root "phoenix\sunbird" } else { Join-Path $local "DiscordPhoenix\sunbird" }
+         Home    = if ($channel) {
+            if (Test-Path $movedData) { Join-Path $movedData "sunbird" } else { Join-Path $root "phoenix\sunbird" }
+         } else {
+            Join-Path $local "DiscordPhoenix\sunbird"
+         }
          # Any build of a channel install, so a Discord still running an
          # older build stops too, and Electron Discord beside it keeps running.
          Under   = if ($channel) { Join-Path $root "phoenix-" } else { "$app\" }

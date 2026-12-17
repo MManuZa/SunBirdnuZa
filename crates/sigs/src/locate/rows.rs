@@ -44,9 +44,9 @@ const DM_STATUS: &[u8] = b"dm-status";
 const NAME_STYLE: u64 = 19;
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
-/// How far from formatting `member-{}-{}` a row loads the id, which 101557
-/// hashes into the element id first.
-const ID_REACH: usize = 32;
+/// How far from formatting `member-{}-{}` a row loads the id, which 101557+
+/// hashes into the element id first (two branches in 101652 take ~54 steps).
+const ID_REACH: usize = 80;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;

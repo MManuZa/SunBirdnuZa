@@ -1623,18 +1623,25 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const REPEATS: usize = 50;
 
    let mut found = Vec::new();
-   for func in ix.source("ops/settings.rs") {
-      if func.callers().len() < CALLERS {
-         continue;
+   for pool in [ix.source("ops/settings.rs"), ix.literal(b"text_and_images.")] {
+      for func in pool {
+         if func.callers().len() < CALLERS {
+            continue;
+         }
+         let mut counts = HashMap::<usize, usize>::new();
+         for (_, callee) in func.calls_at() {
+            *counts.entry(callee).or_default() += 1;
+         }
+         if counts.values().copied().max().unwrap_or(0) >= REPEATS {
+            found.push(func.start);
+         }
       }
-      let mut counts = HashMap::<usize, usize>::new();
-      for (_, callee) in func.calls_at() {
-         *counts.entry(callee).or_default() += 1;
-      }
-      if counts.values().copied().max().unwrap_or(0) >= REPEATS {
-         found.push(func.start);
+      if !found.is_empty() {
+         break;
       }
    }
+   found.sort_unstable();
+   found.dedup();
    let setter = one("user settings setter", &found)?;
    Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
       .check(ix, "user settings setter", setter)?;

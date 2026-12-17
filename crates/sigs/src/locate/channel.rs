@@ -291,34 +291,40 @@ pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<Publi
       .collect::<Vec<_>>();
    found.sort_unstable_by_key(|func| func.start);
    found.dedup_by_key(|func| func.start);
-   let func = one("published channel column width", &found)?;
-   let mut edges = Vec::new();
-   for site in func.flat_call_sites() {
-      let caller = ix
-         .function(site)
-         .ok_or_else(|| format!("the published column call {site:#x} is in no function"))?;
-      let calls = caller.calls_at();
-      let Some(at) = calls.iter().position(|&(at, _)| at == site) else {
-         continue;
-      };
-      let direct = caller
-         .steps()
-         .iter()
-         .any(|step| step.at == site && matches!(step.op, Op::Call(_)));
-      if direct && at > 0 && calls[at - 1].1 == sidebar.rail {
-         edges.push(site);
+   let mut with_edges = Vec::new();
+   for func in found {
+      let mut edges = Vec::new();
+      for site in func.flat_call_sites() {
+         let caller = ix
+            .function(site)
+            .ok_or_else(|| format!("the published column call {site:#x} is in no function"))?;
+         let calls = caller.calls_at();
+         let Some(at) = calls.iter().position(|&(at, _)| at == site) else {
+            continue;
+         };
+         let direct = caller
+            .steps()
+            .iter()
+            .any(|step| step.at == site && matches!(step.op, Op::Call(_)));
+         if direct && at > 0 && calls[at - 1].1 == sidebar.rail {
+            edges.push(site);
+         }
+      }
+      edges.sort_unstable();
+      edges.dedup();
+      if !edges.is_empty() {
+         with_edges.push((func, edges));
       }
    }
-   edges.sort_unstable();
-   edges.dedup();
-   if edges.is_empty() {
+   let [(func, edges)] = with_edges.as_slice() else {
       return Err(format!(
-         "no call to the published column {func:?} adds the rail back"
+         "published channel column width matched {} times",
+         with_edges.len()
       ));
-   }
+   };
    Ok(PublishedColumn {
-      func: func.start,
-      edges,
+      func:  func.start,
+      edges: edges.clone(),
    })
 }
 

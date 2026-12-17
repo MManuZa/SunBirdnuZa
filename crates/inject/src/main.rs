@@ -31,6 +31,7 @@
 //! there, keeping its data, then exits without starting it.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(windows, allow(dead_code))]
 
 #[cfg(windows)] mod channel;
 #[cfg(windows)] mod discord;
@@ -181,6 +182,241 @@ mod windows {
    #[link(name = "advapi32")]
    unsafe extern "system" {
       fn RegDeleteKeyValueW(key: isize, sub_key: *const u16, value: *const u16) -> i32;
+      fn RegOpenKeyExW(
+         key: isize,
+         subkey: *const u16,
+         options: u32,
+         access: u32,
+         result: *mut Handle,
+      ) -> i32;
+      fn RegSetValueExW(
+         key: Handle,
+         name: *const u16,
+         reserved: u32,
+         kind: u32,
+         data: *const u8,
+         len: u32,
+      ) -> i32;
+      fn RegDeleteValueW(key: Handle, name: *const u16) -> i32;
+      fn RegCloseKey(key: Handle) -> i32;
+   }
+
+   const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF;
+   const KEY_SET_VALUE: u32 = 0x0002;
+   const REG_SZ: u32 = 1;
+   const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+   fn set_startup_run(launcher: &Path) {
+      let mut key: Handle = ptr::null_mut();
+      // SAFETY: `RUN_KEY` is NUL-terminated and `key` receives the opened handle.
+      if unsafe {
+         RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &raw mut key,
+         )
+      } != 0
+      {
+         return;
+      }
+      let cmd = wide(format!("\"{}\" --launch", launcher.display()));
+      let bytes = u32::try_from(size_of_val(cmd.as_slice())).unwrap_or(0);
+      // SAFETY: `key` is valid and `cmd` is NUL-terminated UTF-16.
+      unsafe {
+         RegSetValueExW(
+            key,
+            wide("Discord").as_ptr(),
+            0,
+            REG_SZ,
+            cmd.as_ptr().cast(),
+            bytes,
+         );
+         RegDeleteValueW(key, wide("Sunbird").as_ptr());
+         RegCloseKey(key);
+      }
+   }
+
+   fn restore_startup_run(app: &Path) {
+      let mut key: Handle = ptr::null_mut();
+      // SAFETY: `RUN_KEY` is NUL-terminated and `key` receives the opened handle.
+      if unsafe {
+         RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &raw mut key,
+         )
+      } != 0
+      {
+         return;
+      }
+      if let Some(root) = crate::channel::root(app) {
+         let updater = root.join("Update.exe");
+         let cmd = wide(format!(
+            "\"{}\" --processStart Discord.exe",
+            updater.display()
+         ));
+         let bytes = u32::try_from(size_of_val(cmd.as_slice())).unwrap_or(0);
+         // SAFETY: `key` is valid and `cmd` is NUL-terminated UTF-16.
+         unsafe {
+            RegSetValueExW(
+               key,
+               wide("Discord").as_ptr(),
+               0,
+               REG_SZ,
+               cmd.as_ptr().cast(),
+               bytes,
+            );
+         }
+      }
+      // SAFETY: `key` is valid.
+      unsafe {
+         RegDeleteValueW(key, wide("Sunbird").as_ptr());
+         RegCloseKey(key);
+      }
+   }
+
+   /// Strips the `\\?\` verbatim prefix that `canonicalize()` adds on Windows,
+   /// keeping paths clean in `LoadLibraryW`, logs and UI messages.
+   fn strip_verbatim(path: PathBuf) -> PathBuf {
+      if let Some(stripped) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+         PathBuf::from(stripped)
+      } else {
+         path
+      }
+   }
+
+   #[cfg(embedded_dll)]
+   const EMBEDDED_DLL: &[u8] = include_bytes!(env!("EMBEDDED_DLL_PATH"));
+
+   #[cfg(embedded_dll)]
+   fn extract_embedded_dll(home: &Path) -> misstep::Result<(PathBuf, bool)> {
+      fs::create_dir_all(home)?;
+      let dest = home.join("phoenix.dll");
+      let matches = fs::read(&dest).is_ok_and(|bytes| bytes == EMBEDDED_DLL);
+      if !matches {
+         let old = home.join("phoenix.dll.old");
+         let _ = fs::remove_file(&old);
+         if dest.exists() {
+            let _ = fs::rename(&dest, &old);
+         }
+         fs::write(&dest, EMBEDDED_DLL).with_context(|| {
+            format!("No se pudo extraer phoenix.dll en {}.", dest.display())
+         })?;
+      }
+      Ok((dest, !matches))
+   }
+
+   fn close_running(exe: &Path) {
+      let open = running(exe);
+      if !open.is_empty() {
+         for &(process, _) in &open {
+            // SAFETY: opened with TERMINATE by `running`.
+            unsafe { TerminateProcess(process, 0) };
+         }
+         for (process, _) in open {
+            // SAFETY: opened with SYNCHRONIZE by `running`.
+            unsafe { WaitForSingleObject(process, 5000) };
+            // SAFETY: opened by `running`, closed once.
+            unsafe { CloseHandle(process) };
+         }
+         thread::sleep(Duration::from_millis(300));
+      }
+   }
+
+   fn inject_and_verify(
+      exe: &Path,
+      app: &Path,
+      dll: &Path,
+      launcher: &Path,
+      explicit_dll: Option<&Path>,
+      no_runtime: bool,
+      discord_args: &[OsString],
+      force_restart: bool,
+   ) -> misstep::Result<()> {
+      let dll_name = dll.file_name().unwrap_or_default();
+      if !force_restart {
+         let open = running(exe);
+         let already_patched =
+            !open.is_empty() && open.iter().any(|&(_, pid)| has_module(pid, dll_name));
+         for (process, _) in open {
+            // SAFETY: opened by `running`, closed once.
+            unsafe { CloseHandle(process) };
+         }
+         if already_patched {
+            let _ = Command::new(exe).args(discord_args).current_dir(app).spawn();
+            return Ok(());
+         }
+      }
+      close_running(exe);
+      set_restart_env(launcher, explicit_dll, no_runtime);
+      let (process, pid) = launch(exe, app, dll, discord_args).context(
+         "No se pudo iniciar Discord con el parche. Si un antivirus lo bloqueó, permite Sunbird e \
+          inténtalo de nuevo.",
+      )?;
+
+      let mut loaded = false;
+      let mut exited = false;
+      for _ in 0..40 {
+         if has_module(pid, dll_name) {
+            loaded = true;
+            break;
+         }
+         // SAFETY: `process` is a valid handle returned by `launch`.
+         if unsafe { WaitForSingleObject(process, 100) } == 0 {
+            exited = true;
+            break;
+         }
+      }
+      // SAFETY: `process` came from `launch` and is closed once.
+      unsafe { CloseHandle(process) };
+
+      if !loaded {
+         if exited {
+            misstep::bail!(
+               "Discord se cerró inesperadamente al aplicar el parche (PID {pid})."
+            );
+         }
+         misstep::bail!(
+            "Discord inició (PID {pid}), pero no se pudo confirmar que {} haya cargado.",
+            dll_name.to_string_lossy()
+         );
+      }
+      Ok(())
+   }
+
+   fn do_uninstall(
+      home: &Path,
+      app: &Path,
+      exe: &Path,
+      installed_launcher: &Path,
+   ) -> misstep::Result<()> {
+      close_running(exe);
+      let restored = crate::shortcuts::restore_discord(app, installed_launcher).unwrap_or(0);
+      restore_startup_run(app);
+      for file in [
+         "phoenix.dll",
+         "phoenix.dll.old",
+         "discord.txt",
+         "version.txt",
+         "sunbird.exe.old",
+      ] {
+         let _ = fs::remove_file(home.join(file));
+      }
+      let me = env::current_exe().ok();
+      let is_self = me.as_deref().is_some_and(|p| same_file(p, installed_launcher));
+      if !is_self {
+         let _ = fs::remove_file(installed_launcher);
+         let _ = fs::remove_dir(home);
+      }
+      inform(&format!(
+         "Sunbird se desinstaló correctamente.\n\nAccesos directos de Discord restaurados: \
+          {restored}\nYa puedes abrir Discord de forma normal desde la barra de tareas."
+      ));
+      Ok(())
    }
 
    #[link(name = "user32")]
@@ -1024,119 +1260,191 @@ mod windows {
 
    #[expect(
       clippy::too_many_lines,
-      reason = "the launcher's start, each flag in order"
+      reason = "the launcher's start, each flag and GUI option in order"
    )]
    pub fn run() -> misstep::Result<()> {
       let local = env::var_os("LOCALAPPDATA")
          .filter(|dir| !dir.is_empty())
          .map(PathBuf::from)
-         .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
+         .context("Windows no indicó la carpeta AppData (LOCALAPPDATA no está definida).")?;
       let home = local.join("Sunbird");
-      let (self_updated, channel_var) = take_env();
-      let mut args = env::args_os().skip(1).peekable();
-      if let Some(pid) = wait_pid(&mut args)? {
-         wait_for_exit(pid, Duration::from_secs(15));
-      }
-      let asked = asked_channel(&mut args, channel_var.as_deref())?;
-      let asked_app = discord_arg(&mut args)?;
-      if args.peek().is_some_and(|arg| arg == "--uninstall") {
-         uninstall(&local, &home, asked_app.as_deref());
-         return Ok(());
-      }
-      if args.peek().is_some_and(|arg| arg == "--install-discord") {
-         return reinstall_discord(&local, &home, asked);
-      }
-      let args: Vec<OsString> = args.collect();
-      let installing =
-         !dev_run(&args) && !same_file(&env::current_exe()?, &home.join("sunbird.exe"));
-      let mut args = args.into_iter().peekable();
-      let Some(app) = discord_app(&local, &home, asked_app, installing, asked)? else {
-         return Ok(());
-      };
+      let mut asked_app: Option<PathBuf> = None;
+      let mut explicit: Option<PathBuf> = None;
       let mut no_runtime = false;
-      while args
-         .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
-         .is_some()
-      {
-         no_runtime = true;
+      let mut quiet = false;
+      let mut launch_mode = false;
+      let mut waited_pid = false;
+      let mut do_remove = false;
+      let mut discord_args: Vec<OsString> = Vec::new();
+
+      let mut args = env::args_os().skip(1);
+      while let Some(arg) = args.next() {
+         if arg == "--" {
+            discord_args.extend(args);
+            break;
+         } else if arg == "--wait-pid" {
+            let pid_str = args.next().context("--wait-pid requiere un PID")?;
+            let pid: u32 = pid_str
+               .to_str()
+               .and_then(|s| s.parse().ok())
+               .context("--wait-pid requiere un PID numérico")?;
+            wait_for_exit(pid, Duration::from_secs(15));
+            waited_pid = true;
+         } else if arg == "--discord" {
+            let dir = args.next().context("--discord requiere una carpeta")?;
+            asked_app = Some(PathBuf::from(dir));
+         } else if arg == "--no-runtime" || arg == "--gate-only" {
+            no_runtime = true;
+         } else if arg == "--launch" {
+            launch_mode = true;
+         } else if arg == "--quiet" {
+            quiet = true;
+         } else if arg == "--uninstall" {
+            do_remove = true;
+         } else if is_dll(&arg) && explicit.is_none() {
+            explicit = Some(PathBuf::from(arg));
+         } else {
+            discord_args.push(arg);
+         }
       }
-      let exe = phoenix_exe(&app)?;
-      let explicit = args.next_if(|arg| is_dll(arg));
-      while args
-         .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
-         .is_some()
-      {
-         no_runtime = true;
-      }
-      let launcher = if explicit.is_some() {
-         env::current_exe()?
-      } else {
-         home.join("sunbird.exe")
-      };
-      let dll = if let Some(path) = &explicit {
-         PathBuf::from(path)
-      } else if let Some(dll) = install(&local, &home, &app, self_updated, asked)? {
-         dll
-      } else {
+
+      let Some(app) = discord_app(&local, &home, asked_app, false, None)? else {
          return Ok(());
       };
-      let dll = dll
-         .canonicalize()
-         .context("Sunbird couldn't find its phoenix.dll. Open Sunbird again to download it.")?;
-      args.next_if(|arg| arg == "--");
-      let args: Vec<OsString> = args.collect();
+      let exe = phoenix_exe(&app)?;
+      let installed_launcher = home.join("sunbird.exe");
 
-      // A second Discord hands off to the running one and exits, so Sunbird
-      // would never run in the Discord the user sees.
-      let open = running(&exe);
-      if !open.is_empty() {
-         let dll_name = dll.file_name().unwrap_or_default();
-         let with_sunbird = open.iter().any(|&(_, pid)| has_module(pid, dll_name));
-         let restart = if no_runtime {
-            ask(
-               "Discord is already running.\n\nRestart it without the Sunbird plugin runtime? A \
-                call you are in will end.",
-            )
+      if do_remove {
+         return do_uninstall(&home, &app, &exe, &installed_launcher);
+      }
+
+      let me = env::current_exe()?;
+      let resolve_dll = || -> misstep::Result<(PathBuf, bool)> {
+         let (dll_path, updated) = if let Some(path) = &explicit {
+            (path.clone(), false)
          } else {
-            !with_sunbird
-               && ask(
-                  "Discord is already running without Sunbird.\n\nRestart it with Sunbird? A call \
-                   you are in will end.",
-               )
+            #[cfg(embedded_dll)]
+            {
+               extract_embedded_dll(&home)?
+            }
+            #[cfg(not(embedded_dll))]
+            {
+               let beside = me.parent().map(|dir| dir.join("phoenix.dll"));
+               if let Some(p) = beside.filter(|p| p.is_file()) {
+                  (p, false)
+               } else {
+                  (home.join("phoenix.dll"), false)
+               }
+            }
          };
-         for &(process, _) in &open {
-            if restart {
-               // SAFETY: opened with TERMINATE by `running`.
-               unsafe { TerminateProcess(process, 0) };
-            }
-         }
-         for (process, _) in open {
-            if restart {
-               // SAFETY: opened with SYNCHRONIZE by `running`.
-               unsafe { WaitForSingleObject(process, 5000) };
-            }
-            // SAFETY: opened by `running`, closed once.
-            unsafe { CloseHandle(process) };
-         }
-         if !restart {
-            // Brings the running Discord forward, or leaves it as the user chose.
-            if with_sunbird {
-               Command::new(&exe).args(&args).current_dir(&app).spawn()?;
-            }
-            return Ok(());
-         }
+         let canon = dll_path.canonicalize().with_context(|| {
+            format!(
+               "No se encontró phoenix.dll en {}. Compila o copia phoenix.dll junto al inyector.",
+               dll_path.display()
+            )
+         })?;
+         Ok((strip_verbatim(canon), updated))
+      };
+
+      // Silent direct launch from patched Discord shortcuts, startup, internal
+      // restart, or CLI scripts.
+      if launch_mode || quiet || waited_pid || explicit.is_some() {
+         let (dll, updated) = resolve_dll()?;
+         let launcher = if explicit.is_some() {
+            &me
+         } else {
+            &installed_launcher
+         };
+         let force_restart = explicit.is_some() || quiet || waited_pid || no_runtime || updated;
+         return inject_and_verify(
+            &exe,
+            &app,
+            &dll,
+            launcher,
+            explicit.as_ref().map(|_| dll.as_path()),
+            no_runtime,
+            &discord_args,
+            force_restart,
+         );
       }
 
-      if let Err(err) = crate::discord::apply(&home, &app) {
-         alert(&format!("{err:#}"));
+      // Interactive GUI when double-clicked directly.
+      let ver = crate::discord::version(&exe).unwrap_or_else(|| "desconocida".to_owned());
+      let data_dir = crate::discord::data_dir(&local, &app);
+      let patched = crate::shortcuts::patched_count(&installed_launcher);
+      let status = if patched > 0 {
+         format!("Estado: Instalado ({patched} accesos directos de Discord parcheados)")
+      } else {
+         "Estado: Accesos directos de Discord sin parchear".to_owned()
+      };
+      let content = format!(
+         "Discord detectado: {ver}\nCarpeta: {}\nDatos: {}\n{status}",
+         app.display(),
+         data_dir.display()
+      );
+      let labels = [
+         "Instalar y parchear Discord\nParchea los accesos directos originales de Discord (barra \
+          de tareas, escritorio e inicio) para que siempre abra con Sunbird, cierra Discord y \
+          aplica el parche."
+            .to_owned(),
+         "Solo inyectar e iniciar Discord ahora\nCierra Discord si está abierto, inyecta Sunbird y \
+          te avisa si se parcheó con éxito."
+            .to_owned(),
+         "Desinstalar Sunbird\nCierra Discord, restaura los accesos directos originales de Discord \
+          y elimina Sunbird."
+            .to_owned(),
+      ];
+
+      match command_links("SunBirdnuZa — Instalador e inyector", &content, &labels) {
+         Choice::Picked(0) => {
+            close_running(&exe);
+            let (dll, _) = resolve_dll()?;
+            fs::create_dir_all(&home)?;
+            if !same_file(&me, &installed_launcher) {
+               let old = home.join("sunbird.exe.old");
+               let _ = fs::remove_file(&old);
+               if installed_launcher.exists() {
+                  let _ = fs::rename(&installed_launcher, &old);
+               }
+               let _ = fs::copy(&me, &installed_launcher);
+            }
+            let dest_dll = home.join("phoenix.dll");
+            if !same_file(&dll, &dest_dll) {
+               let _ = fs::copy(&dll, &dest_dll);
+            }
+            let active_dll = strip_verbatim(dest_dll.canonicalize().unwrap_or(dll));
+            let count = crate::shortcuts::patch_discord(&app, &installed_launcher).unwrap_or(0);
+            set_startup_run(&installed_launcher);
+            inject_and_verify(
+               &exe,
+               &app,
+               &active_dll,
+               &installed_launcher,
+               None,
+               no_runtime,
+               &discord_args,
+               true,
+            )?;
+            inform(&format!(
+               "Discord Phoenix ({ver}) se parcheó e inició con éxito.\n\nAccesos directos de \
+                Discord actualizados: {count}\nAhora puedes abrir Discord desde la barra de tareas \
+                o el escritorio como siempre."
+            ));
+            Ok(())
+         },
+         Choice::Picked(1) => {
+            close_running(&exe);
+            let (dll, _) = resolve_dll()?;
+            inject_and_verify(&exe, &app, &dll, &me, None, no_runtime, &discord_args, true)?;
+            inform(&format!(
+               "Discord Phoenix ({ver}) se parcheó e inició con éxito.\n\nRuta: {}",
+               app.display()
+            ));
+            Ok(())
+         },
+         Choice::Picked(2) => do_uninstall(&home, &app, &exe, &installed_launcher),
+         _ => Ok(()),
       }
-      // An update may have renamed the executable.
-      let exe = crate::discord::client(&app).unwrap_or(exe);
-      set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
-      launch(&exe, &app, &dll, &args).context(
-         "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
-          again.",
-      )
    }
 
    /// `--install-discord`: installs the build the user picks in place of the
@@ -1294,6 +1602,9 @@ mod windows {
 
    fn set_restart_env(launcher: &Path, explicit_dll: Option<&Path>, no_runtime: bool) {
       let mut restart_args = Vec::new();
+      if explicit_dll.is_none() {
+         restart_args.extend("--launch ".encode_utf16());
+      }
       if no_runtime {
          restart_args.extend("--no-runtime ".encode_utf16());
       }
@@ -1318,7 +1629,7 @@ mod windows {
       app: &Path,
       dll: &Path,
       args: &[OsString],
-   ) -> misstep::Result<()> {
+   ) -> misstep::Result<(Handle, u32)> {
       let mut command = Vec::new();
       append_quoted(&mut command, exe.as_os_str());
       for arg in args {
@@ -1356,23 +1667,24 @@ mod windows {
       let queued = queue_load(&info, &wide(dll));
       if queued.is_err() {
          // SAFETY: `info.process` is the suspended child created above.
-         unsafe { TerminateProcess(info.process, 1) };
-      } else {
-         // SAFETY: `info.thread` is the child's suspended main thread.
-         unsafe { ResumeThread(info.thread) };
+         unsafe {
+            TerminateProcess(info.process, 1);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
+         }
+         queued?;
       }
-      // SAFETY: both handles came from CreateProcessW and are closed once.
+      // SAFETY: `info.thread` is the child's suspended main thread.
       unsafe {
+         ResumeThread(info.thread);
          CloseHandle(info.thread);
-         CloseHandle(info.process);
       }
-      queued?;
       println!(
          "started Discord (pid {}) with {}",
          info.process_id,
          dll.display()
       );
-      Ok(())
+      Ok((info.process, info.process_id))
    }
 
    /// Copies `dll` into the child and queues `LoadLibraryW` on its main

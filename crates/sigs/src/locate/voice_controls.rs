@@ -73,16 +73,13 @@ fn toggle(ix: &Index<'_>, op: &[u8]) -> Found<usize> {
    }
 }
 
-/// The leave entry, whose only caller passes the `"leave voice"` label.
+/// The leave entry, called only by functions passing the `"leave voice"` label.
 fn leave(ix: &Index<'_>) -> Found<usize> {
    let labelled = ix.literal(LEAVE_LABEL.as_bytes());
    let is_label = |func: &Func<'_>| labelled.iter().any(|label| label.start == func.start);
    let func = walk(ix, LEAVE_OP, is_label)?;
-   if func
-      .callers()
-      .one("the leave-voice entry's caller")
-      .is_ok_and(|caller| is_label(&caller))
-   {
+   let callers = func.callers();
+   if !callers.is_empty() && callers.iter().all(|caller| is_label(&caller)) {
       Ok(func.start)
    } else {
       Err(format!(
