@@ -23,12 +23,12 @@ use phoenix_runtime::{
    ChoiceSpec,
    Decoration,
    IconSpec,
-   MenuTarget,
    MountSlot,
    UiRefusal,
    WasmAction,
    WasmDecorator,
    WasmTab,
+   capabilities::MobileSlot,
 };
 
 use crate::patches::{
@@ -241,9 +241,8 @@ pub fn action_added(action: &WasmAction) -> Result<(), UiRefusal> {
    // their own and nothing in the tree naming the channel, server or person
    // they were opened on, so refuse them rather than landing them in the
    // message menu.
-   if action.target != MenuTarget::Message {
-      return Err(UiRefusal::NotOnThisPlatform);
-   }
+   action.target.on_mobile()?;
+
    if !action.children.is_empty() {
       submenus().insert(action.id, Submenu {
          title: action.row.label.clone(),
@@ -275,14 +274,12 @@ pub fn mount_button(
    id: u64,
    button: &ButtonSpec,
 ) -> Result<(), UiRefusal> {
-   let target = match slot {
-      MountSlot::ComposerActions => Target::Composer,
-      MountSlot::HeaderActions => Target::Header,
-      MountSlot::GifPicker => Target::GifPicker,
-      MountSlot::ServerList | MountSlot::AccountActions => {
-         return Err(UiRefusal::NotOnThisPlatform);
-      },
+   let target = match MobileSlot::try_from(slot)? {
+      MobileSlot::Composer => Target::Composer,
+      MobileSlot::Header => Target::Header,
+      MobileSlot::GifPicker => Target::GifPicker,
    };
+
    stand_in(Owned::Button(id), Contribution {
       id: ContributionId::next(),
       plugin: plugin.to_owned(),

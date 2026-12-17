@@ -44,6 +44,8 @@ use phoenix_sigs::{
          SvgBuilders,
          svg_builders,
       },
+      modal::ListenerPush,
+      vec_push::VecPush,
    },
 };
 
@@ -86,6 +88,26 @@ impl SharedString {
       }
    }
 
+   /// Where the text of the `SharedString` at `at` lies, read without
+   /// touching the text: inline after its tag, a static's own, or an
+   /// `Arc<str>`'s after its two counts. `None` for a tag no `SharedString`
+   /// has, or a null or misaligned pointer.
+   ///
+   /// # Safety
+   /// `at` is readable for a `SharedString`'s 24 bytes, aligned or not.
+   pub unsafe fn text_at(at: *const u8) -> Option<(*const u8, usize)> {
+      // SAFETY: the caller's 24 readable bytes; a copy owns nothing to drop.
+      let string = unsafe { at.cast::<Self>().read_unaligned() };
+      match string.tag {
+         len @ 0..Self::STATIC => Some((at.wrapping_add(1), len.into())),
+         Self::STATIC if !string.ptr.is_null() => Some((string.ptr, string.len)),
+         Self::ARC if !string.ptr.is_null() && string.ptr.addr().is_multiple_of(8) => {
+            Some((string.ptr.wrapping_add(16), string.len))
+         },
+         _ => None,
+      }
+   }
+
    /// An `Arc<str>` on Discord's heap, which Discord frees with the element
    /// it moves into. Interned only before the builders resolve.
    pub fn from_str(s: &str) -> Self {
@@ -119,6 +141,15 @@ static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> =
 
 pub fn intern_str(s: &str) -> &'static str {
    intern(s)
+}
+
+/// Whether `len` bytes at `ptr` are a string [`intern_str`] gave out.
+pub fn interned(ptr: *const u8, len: usize) -> bool {
+   INTERNED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .any(|text| text.as_ptr() == ptr && text.len() == len)
 }
 
 fn intern(s: &str) -> &'static str {
@@ -169,6 +200,97 @@ impl<const N: usize> Scratch<N> {
    }
 }
 
+type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8);
+type GrowFn = unsafe extern "C" fn(*mut c_void);
+
+/// Appends to one of Discord's `Vec<T>`s the way its builder does.
+#[derive(Clone, Copy)]
+pub enum VecPusher {
+   Function(PushFn),
+   Inline { grow: GrowFn, size: usize },
+}
+
+impl VecPusher {
+   /// # Safety
+   ///
+   /// `found` was located in the running image.
+   pub unsafe fn new(found: VecPush) -> Self {
+      // SAFETY: the caller's; both are functions of these ABIs in the image.
+      unsafe {
+         match found {
+            VecPush::Function { push, .. } => {
+               Self::Function(std::mem::transmute::<usize, PushFn>(push))
+            },
+            VecPush::Inline { grow, size } => {
+               Self::Inline {
+                  grow: std::mem::transmute::<usize, GrowFn>(grow),
+                  size,
+               }
+            },
+         }
+      }
+   }
+
+   /// Moves the item at `item` onto the end of `vec`.
+   ///
+   /// # Safety
+   ///
+   /// `vec` is a live `Vec` of the located push's items, and `item` holds one.
+   pub unsafe fn push(self, vec: *mut c_void, item: *mut u8) {
+      match self {
+         // SAFETY: the caller's.
+         Self::Function(push) => unsafe { push(vec, item) },
+         Self::Inline { grow, size } => {
+            let raw = vec.cast::<crate::discord::RawVec>();
+            // SAFETY: `vec` is a live `[cap, ptr, len]` `Vec` of `size`-byte
+            // items, and after `grow_one` it has room past `len`.
+            unsafe {
+               if (*raw).len == (*raw).cap {
+                  grow(vec);
+               }
+               ptr::copy_nonoverlapping(item, (*raw).ptr.add((*raw).len * size), size);
+               (*raw).len += 1;
+            }
+         },
+      }
+   }
+}
+
+type ListenerPushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
+
+/// Appends the boxed listener `(data, vtable)` to one of an `Interactivity`'s
+/// `Vec<Box<dyn ..>>`s the way Discord's own listener setters do.
+///
+/// # Safety
+///
+/// `push` was located in the running image for this kind of `Vec`, `vec` is
+/// one live, and `vtable` takes `data` as its `self`.
+pub unsafe fn push_listener(
+   push: ListenerPush,
+   vec: *mut c_void,
+   data: *mut u8,
+   vtable: *const RcFnVtbl,
+) {
+   match push {
+      // SAFETY: the caller's; `push(vec, data, vtable)` moves the box in.
+      ListenerPush::Call(push) => unsafe {
+         std::mem::transmute::<usize, ListenerPushFn>(push)(vec, data, vtable);
+      },
+      ListenerPush::Grow(grow) => {
+         let mut boxed = [data as usize, vtable as usize];
+         // SAFETY: the caller's; the `Vec` holds two-word boxes and `grow`
+         // is its `grow_one`.
+         unsafe {
+            VecPusher::new(VecPush::Inline {
+               grow,
+               size: size_of_val(&boxed),
+            })
+            .push(vec, boxed.as_mut_ptr().cast());
+         }
+      },
+   }
+}
+
 pub type RawDiv = Scratch<{ layout::DIV_CAP }>;
 type RawSwitch = Scratch<{ layout::SCRATCH_CAP }>;
 /// A GPUI `ElementId`, 0x28 bytes, padded to [`Scratch`]'s alignment.
@@ -177,6 +299,13 @@ pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 
 #[repr(C, align(8))]
 pub struct RawAnyElement([u8; layout::ANY_ELEMENT]);
+
+#[cfg(arm64_desktop)]
+impl RawAnyElement {
+   pub const fn zeroed() -> Self {
+      Self([0; layout::ANY_ELEMENT])
+   }
+}
 
 #[repr(C)]
 pub struct RcInner {
@@ -263,6 +392,13 @@ pub enum BtnSize {
 /// Encodes `Some(Length::Definite(DefiniteLength::Fraction(1.0)))` (`w_full` /
 /// `h_full`) in GPUI's `StyleRefinement`.
 pub const W_FULL: u64 = 0x3F80_0000_0000_0002;
+
+/// Encodes `Some(Length::Auto)`.
+pub const LENGTH_AUTO: u64 = 0xFFFF_FFFF;
+
+/// `Option<Display>`'s `None` variant of taffy's `Display { Block, Flex, Grid,
+/// None }`.
+pub const DISPLAY_NONE: u8 = 3;
 
 /// Encodes `Some(AbsoluteLength::Pixels(px))` in GPUI's `StyleRefinement`.
 pub fn gpui_px(px: f32) -> u64 {
@@ -457,6 +593,7 @@ struct UiState {
    filter_open:         bool,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
+   catalog_installed:   Installed,
    #[cfg(any(windows, target_os = "linux"))]
    manifest_open:       bool,
 }
@@ -464,6 +601,13 @@ struct UiState {
 /// The release this build belongs to. `update::VERSION` is the build stamp
 /// the site compares, which reads as noise in the header.
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
+
+/// Whether the catalog lists the plugins that are already installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Installed {
+   Shown,
+   Hidden,
+}
 
 /// The catalog's plugins by desktop support.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,6 +625,7 @@ impl Default for UiState {
          filter_open:         false,
          catalog_filter:      None,
          catalog_filter_open: false,
+         catalog_installed:   Installed::Shown,
          #[cfg(any(windows, target_os = "linux"))]
          manifest_open:       false,
       }
@@ -506,6 +651,8 @@ enum Action {
    ToggleFilterMenu,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
+   /// The catalog's Hide Installed tick box, with what a press sets.
+   SetCatalogInstalled(Installed),
    OpenPlugin(String),
    ToggleStaff,
    ToggleDeveloperMode,
@@ -528,6 +675,8 @@ enum Action {
    EditPluginCode(String),
    OpenInstallUrl,
    InstallFromFile,
+   ExportPlugins,
+   ImportPlugins,
    UninstallPlugin(String),
    InstallCatalog(String),
    /// A plugin a repository lists: the repository's index URL and the name.
@@ -538,6 +687,8 @@ enum Action {
    ImportThemeFile,
    ImportThemeUrl,
    DeleteTheme(String),
+   /// Opens a theme's file in the system's text editor.
+   EditTheme(String),
    /// Opens a theme's `@param` settings.
    ThemeSettings(String),
    OpenThemesFolder,
@@ -634,6 +785,17 @@ unsafe fn switch_callback(
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
          Action::ToggleTheme(file) => themes::toggle(file, on),
+         Action::SetCatalogInstalled(_) => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .catalog_installed = if on {
+               Installed::Hidden
+            } else {
+               Installed::Shown
+            };
+            crate::settings::refresh();
+         },
          _ => {},
       }
    });
@@ -710,6 +872,12 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter_open = !ui.catalog_filter_open;
          },
+         Action::SetCatalogInstalled(installed) => {
+            UI_STATE
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .catalog_installed = installed;
+         },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
          Action::SetAllPlugins(on) => set_all_plugins(on),
@@ -769,6 +937,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
+         Action::ExportPlugins => plugins::export_list(),
+         Action::ImportPlugins => {
+            std::thread::spawn(plugins::import_list);
+         },
          Action::UninstallPlugin(name) => {
             if let Err(err) = phoenix_runtime::uninstall(&name) {
                log::warn!("sunbird settings: uninstall {name}: {err}");
@@ -776,7 +948,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::ImportThemeFile => themes::import_file(),
          Action::ImportThemeUrl => themes::import_url(),
-         Action::DeleteTheme(file) => themes::delete(file),
+         Action::DeleteTheme(file) => themes::confirm_delete(file),
+         Action::EditTheme(file) => themes::edit(file),
          Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => plugins::open_folder(),
@@ -795,19 +968,62 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
 fn open_add_repository() {
    crate::modal::open_prompt(crate::modal::Prompt {
       title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
-      on_submit: Arc::new(|text| {
-         match phoenix_runtime::repos::add(&text) {
-            Ok(url) => {
-               let label = phoenix_runtime::repos::label(&url);
-               phoenix_ui_desktop::toast(&format!("Added repository {label}"));
-            },
-            Err(err) => {
-               log::warn!("sunbird settings: add repository: {err}");
-               phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
-            },
-         }
-      }),
+      on_submit: Arc::new(confirm_repository),
    });
+}
+
+/// Asks before adding repository `text`, since its plugins run with the
+/// user's Discord session and nobody has checked them.
+fn confirm_repository(text: String) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let body = format!(
+      "Plugins from {text} run inside Discord as you: they can read your messages, send messages \
+       and change your account. Sunbird does not review them.\n\nAdd it only if you trust whoever \
+       runs it."
+   );
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    "Add this repository?".to_owned(),
+      sections: vec![
+         ModalSection::Text {
+            title: Some("Unreviewed plugins".to_owned()),
+            text:  body,
+         },
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Add Repository".to_owned(),
+            icon:     None,
+            size:     None,
+            danger:   true,
+            primary:  false,
+            on_press: Arc::new(move || {
+               if let Some(&id) = close_id.get() {
+                  crate::modal::close_page(id);
+               }
+               let text = text.clone();
+               std::thread::spawn(move || {
+                  match phoenix_runtime::repos::add(&text) {
+                     Ok(url) => {
+                        let label = phoenix_runtime::repos::label(&url);
+                        phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+                     },
+                     Err(err) => {
+                        log::warn!("sunbird settings: add repository: {err}");
+                        phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+                     },
+                  }
+               });
+            }),
+         }]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
 }
 
 /// Installs plugin `name` as repository `repo` last listed it.
@@ -984,12 +1200,35 @@ pub struct Style {
 }
 
 impl Style {
+   /// The `StyleRefinement` at `ptr`.
+   ///
+   /// # Safety
+   /// `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+   pub const unsafe fn at(ptr: *mut u8, at: &'static StyleOffsets) -> Self {
+      Self { ptr, at }
+   }
+
    fn put<T>(&self, field: usize, value: T) {
       if field + size_of::<T>() <= self.at.bytes {
          // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
          // `div_style_mut` returned, and the write is inside it.
          unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
       }
+   }
+
+   /// The `T` at `field`, as the `Div` has it.
+   pub fn read<T: Copy>(&self, field: usize) -> Option<T> {
+      (field + size_of::<T>() <= self.at.bytes).then(|| {
+         // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes,
+         // and the read is inside it.
+         unsafe { self.ptr.add(field).cast::<T>().read_unaligned() }
+      })
+   }
+
+   /// A field's bytes as [`Style::read`] took them from another `Div`, for
+   /// fields that own nothing.
+   pub fn raw<const N: usize>(&self, field: usize, bytes: [u8; N]) {
+      self.put(field, bytes);
    }
 
    /// A one-byte enum field.
@@ -1042,6 +1281,19 @@ impl Style {
 
    pub fn shared_string(&self, field: usize, value: SharedString) {
       self.put(field, value);
+   }
+
+   /// The color of a `Some(Background::Solid(hsla))`: tag `0`, a color space
+   /// that is not `None`'s `2`.
+   pub fn solid(&self) -> Option<[f32; 4]> {
+      let field = self.at.background;
+      (field + 0x18 <= self.at.bytes)
+         .then(|| {
+            // SAFETY: `ptr` is a live `StyleRefinement` of `at.bytes` bytes.
+            unsafe { self.ptr.add(field).cast::<[u32; 6]>().read_unaligned() }
+         })
+         .filter(|words| words[0] == 0 && words[1] != 2)
+         .map(|words| std::array::from_fn(|at| f32::from_bits(words[2 + at])))
    }
 
    /// `Some(Background::Solid(hsla))`: tag `0`, the color at `+8`, and zeroed
@@ -1409,10 +1661,57 @@ impl Builder {
       });
    }
 
-   /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
-   /// be drawn, running `action` when pressed.
-   fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-      let color = self.theme.muted;
+   /// An 18px icon drawn from `svg` with `label` as its tooltip, or
+   /// `fallback` as text when icons cannot be drawn, running `action` when
+   /// pressed. `id` names the tooltip's element.
+   fn icon_button(
+      &self,
+      id: &str,
+      svg: &str,
+      fallback: &str,
+      label: &str,
+      action: Action,
+   ) -> Option<RawAnyElement> {
+      self.tinted_icon_button(id, svg, fallback, label, self.theme.muted, action)
+   }
+
+   /// Discord's `mana` icon as a toolbar button running `action`, with
+   /// `label` as its tooltip, or `label` as text where icons cannot be drawn.
+   /// `id` names the tooltip's element.
+   fn tool_button(
+      &self,
+      id: &str,
+      mana: &str,
+      label: &str,
+      color: [f32; 4],
+      action: Action,
+   ) -> Option<RawAnyElement> {
+      let mut cell = chain(self.sym.div_flex, self.raw_div());
+      self.style_div(&mut cell, |s| {
+         s.lengths(&s.at.padding, gpui_px(6.0));
+         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      });
+      let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(mana.to_owned()));
+      if let (Some(svgs), Some(path)) = (SVG.get(), path) {
+         let mut icon = svg_icon(self, svgs, path, gpui_px(20.0), color);
+         self.push_any(&mut cell, &mut icon);
+      } else {
+         cell = self.push_div(cell, self.text_line(label, color, 13.0)?);
+      }
+      crate::composer::buttons::with_tooltip(self.clickable(cell, action), id, label)
+   }
+
+   /// [`Self::icon_button`] in `color`, like the theme's danger red for a
+   /// destructive action.
+   fn tinted_icon_button(
+      &self,
+      id: &str,
+      svg: &str,
+      fallback: &str,
+      label: &str,
+      color: [f32; 4],
+      action: Action,
+   ) -> Option<RawAnyElement> {
       let mut button = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut button, |s| {
          s.lengths(&s.at.padding, gpui_px(4.0));
@@ -1424,7 +1723,7 @@ impl Builder {
       } else {
          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
       }
-      Some(self.clickable(button, action))
+      crate::composer::buttons::with_tooltip(self.clickable(button, action), id, label)
    }
 
    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
@@ -1512,8 +1811,7 @@ pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
 /// A fresh `Div`'s untouched base `StyleRefinement`, for builds that inline
 /// `StyleRefinement::default`. Its unset fields own nothing, so byte copies
 /// of it are independent defaults.
-#[cfg(x86_desktop)]
-fn unset_refinement() -> Option<&'static [u8]> {
+pub fn unset_refinement() -> Option<&'static [u8]> {
    static UNSET: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
    UNSET
       .get_or_init(|| {
@@ -1767,6 +2065,17 @@ pub fn text_block(title: &str, subtitle: &str) -> Option<RawDiv> {
    Some(Builder::new(SYMBOLS.get()?).text_block(title, subtitle))
 }
 
+/// One line of styled text, as tall as its own line height. `weight` is a
+/// font weight like 600 for semibold, where the build's style has the field.
+pub fn text_line(
+   text: &str,
+   color_hsla: [f32; 4],
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   Builder::new(SYMBOLS.get()?).text_line_weighted(text, color_hsla, font_px, weight)
+}
+
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
    if let Some(sym) = SYMBOLS.get() {
       Builder::new(sym).write_any(div, sret);
@@ -1842,6 +2151,20 @@ pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
 /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
 pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
    SYMBOLS.get().map(|sym| rc_u64(sym, value))
+}
+
+/// Boxes `value` on Discord's own heap, for a `Box<usize>` Discord frees.
+#[cfg(x86_desktop)]
+#[expect(clippy::cast_ptr_alignment, reason = "allocated with usize's alignment")]
+pub fn alloc_box_usize(value: usize) -> Option<*mut usize> {
+   let sym = SYMBOLS.get()?;
+   // SAFETY: Discord's `alloc_or_oom(align, size)`, which aborts rather than
+   // return null.
+   unsafe {
+      let ptr = (sym.alloc_or_oom)(align_of::<usize>(), size_of::<usize>()).cast::<usize>();
+      ptr.write(value);
+      Some(ptr)
+   }
 }
 
 #[expect(
@@ -2082,7 +2405,7 @@ struct SelectSymbols {
    value:       SelectMoveFn,
    into_any:    SelectIntoAnyFn,
    option_new:  OptionNewFn,
-   option_push: OptionPushFn,
+   option_push: VecPusher,
    on_change:   usize,
 }
 
@@ -2097,7 +2420,6 @@ type SelectIntoAnyFn =
    unsafe extern "C" fn(*mut RawAnyElement, *mut RawSelect, *const c_void) -> *mut RawAnyElement;
 type OptionNewFn =
    unsafe extern "C" fn(*mut RawSelect, *const u8, usize, *mut SharedString) -> *mut RawSelect;
-type OptionPushFn = unsafe extern "C" fn(*mut RawVec, *mut RawSelect);
 
 static SELECT: OnceLock<SelectSymbols> = OnceLock::new();
 
@@ -2134,7 +2456,7 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
          value:       std::mem::transmute::<usize, SelectMoveFn>(found.value),
          into_any:    std::mem::transmute::<usize, SelectIntoAnyFn>(found.into_any),
          option_new:  std::mem::transmute::<usize, OptionNewFn>(found.option_new),
-         option_push: std::mem::transmute::<usize, OptionPushFn>(found.option_push),
+         option_push: VecPusher::new(found.option_push),
          on_change:   found.on_change,
       }
    };
@@ -2165,7 +2487,7 @@ pub fn native_select(
       // which Discord's own `push` grows.
       unsafe {
          (sel.option_new)(&raw mut option, value.as_ptr(), value.len(), &raw mut label);
-         (sel.option_push)(&raw mut options, &raw mut option);
+         sel.option_push.push((&raw mut options).cast(), (&raw mut option).cast());
       }
    }
    // `Option<String>`, `None` in the capacity's niche.
@@ -2205,17 +2527,10 @@ pub fn native_select(
 /// # Safety
 /// `ss` points to a live `SharedString`.
 pub unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
-   // SAFETY: the caller's `SharedString`, whose tag says where its bytes are.
+   // SAFETY: the caller's live `SharedString`, whose text lives with it.
    let bytes = unsafe {
-      let ss = &*ss;
-      match ss.tag {
-         SharedString::STATIC => slice::from_raw_parts(ss.ptr, ss.len),
-         SharedString::ARC => slice::from_raw_parts(ss.ptr.add(16), ss.len),
-         len @ 0..SharedString::STATIC => {
-            slice::from_raw_parts(ptr::from_ref(ss).cast::<u8>().add(1), len.into())
-         },
-         _ => return None,
-      }
+      let (text, len) = SharedString::text_at(ss.cast())?;
+      slice::from_raw_parts(text, len)
    };
    str::from_utf8(bytes).ok().map(str::to_owned)
 }
@@ -2271,9 +2586,9 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
    let Some(sym) = SYMBOLS.get() else {
       return;
    };
-   let interactivity = sym.layout.div.interactivity_size;
+   let div = sym.layout.div;
    let found = match crate::located::get("image::img_builders", || {
-      locate::image::img_builders(ix, interactivity)
+      locate::image::img_builders(ix, &div)
    }) {
       Ok(found) => found,
       Err(err) => {

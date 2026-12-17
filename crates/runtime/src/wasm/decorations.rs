@@ -159,11 +159,44 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
    drawn
 }
 
+/// Non-blocking variant of [`render`]: returns `None` if any active decorator's
+/// plugin store is currently busy so the caller can fall back to a worker.
+#[must_use]
+pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   if !active(decoration) {
+      return Some(Vec::new());
+   }
+   let decorators = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == decoration)
+      .map(|registration| registration.decorator.id)
+      .collect::<Vec<_>>();
+   let mut drawn = Vec::new();
+   for decorator in decorators {
+      if let Some(rendered) = render_one_with(decorator, id, false).ok()? {
+         drawn.push(rendered);
+      }
+   }
+   drawn.sort_by_key(|rendered| rendered.priority);
+   Some(drawn)
+}
+
 /// What `decorator` draws for `id`, or `None` when it draws nothing or its
 /// plugin is busy, stopped or trapped. Plugins may register or drop
 /// decorators, so the lock goes before calling them.
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
+   render_one_with(decorator, id, true).ok().flatten()
+}
+
+/// The decorator is gone, or its plugin is busy, stopped or trapped.
+struct Unavailable;
+
+fn render_one_with(
+   decorator: u64,
+   id: u64,
+   blocking: bool,
+) -> Result<Option<Rendered>, Unavailable> {
    let (session, tag, priority) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
@@ -173,13 +206,22 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.tag,
             registration.decorator.priority,
          )
-      })?;
-   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
-      match exports.ui.as_ref() {
-         Some(handler) => handler.call_render(accessor, tag, id).await,
-         None => Ok(None),
-      }
-   })??;
+      })
+      .ok_or(Unavailable)?;
+   let session = session.upgrade().ok_or(Unavailable)?;
+   let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
+                     exports: &crate::wasm::Exports| match exports.ui.as_ref() {
+      Some(handler) => handler.call_render(accessor, tag, id).await,
+      None => Ok(None),
+   };
+   let called = if blocking {
+      session.blocking(call)
+   } else {
+      session.try_blocking(call)
+   };
+   let Some(rendered) = called.ok_or(Unavailable)? else {
+      return Ok(None);
+   };
    let pieces = rendered
       .pieces
       .into_iter()
@@ -192,11 +234,11 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       })
       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
       .collect::<Vec<_>>();
-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   Ok((!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
       priority,
       pieces,
       tint: rendered.tint,
-   })
+   }))
 }
 
 impl From<ui::Glyph> for Glyph {

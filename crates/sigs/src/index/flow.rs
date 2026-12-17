@@ -34,6 +34,8 @@ pub enum Val {
    },
    Addr(usize),
    Imm(u64),
+   /// What the first call returned plus this, in [`walk_returned`].
+   Returned(isize),
 }
 
 impl Val {
@@ -47,6 +49,12 @@ impl Val {
             }
          },
          Self::Addr(at) => Self::Addr(at.wrapping_add_signed(by)),
+         Self::Returned(at) => {
+            match at.checked_add(by) {
+               Some(at) => Self::Returned(at),
+               None => Self::Unknown,
+            }
+         },
          Self::Unknown | Self::Imm(_) => Self::Unknown,
       }
    }
@@ -119,7 +127,21 @@ fn meet(into: &mut Regs, other: &Regs) {
 
 /// Calls `visit(index, step, regs)` for each step with the registers before
 /// it, `sp` starting at `Val::Stack(0)`.
-pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)) {
+pub fn walk(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+   walk_from(isa, steps, false, visit);
+}
+
+/// [`walk`], with the first call's return register as `Val::Returned(0)`.
+pub fn walk_returned(isa: Isa, steps: &[Step], visit: impl FnMut(usize, &Step, &Regs)) {
+   walk_from(isa, steps, true, visit);
+}
+
+fn walk_from(
+   isa: Isa,
+   steps: &[Step],
+   mut returned: bool,
+   mut visit: impl FnMut(usize, &Step, &Regs),
+) {
    let sp = usize::from(isa.sp());
    let mut regs = [Val::Unknown; 32];
    regs[sp] = Val::Stack(0);
@@ -183,6 +205,10 @@ pub fn walk(isa: Isa, steps: &[Step], mut visit: impl FnMut(usize, &Step, &Regs)
             if isa.caller_saved() & 1 << reg != 0 {
                *val = Val::Unknown;
             }
+         }
+         if returned {
+            returned = false;
+            regs[usize::from(isa.ret())] = Val::Returned(0);
          }
       }
       if let Some((reg, by)) = step.writeback {
@@ -248,6 +274,12 @@ pub fn follow(
          },
          _ => (None, None),
       };
+      let written = match step.op {
+         Op::Store { base, offset, .. } => [Some((base, offset)), None],
+         Op::StorePair { base, offset, .. } => [Some((base, offset)), Some((base, offset + 8))],
+         _ => [None; 2],
+      };
+      spills.retain(|slot| !written.contains(&Some(*slot)));
       copies &= !step.writes;
       if calls(step) && !probes_stack(isa, steps, index) {
          copies &= !isa.caller_saved();
@@ -280,4 +312,36 @@ pub(crate) fn probes_stack(isa: Isa, steps: &[Step], index: usize) -> bool {
 #[cfg(not(desktop_locators))]
 pub(crate) const fn probes_stack(_isa: Isa, _steps: &[Step], _index: usize) -> bool {
    false
+}
+
+/// Where `steps` first read or write through what `entry` held on entry.
+#[must_use]
+pub fn dereferenced(isa: Isa, steps: &[Step], entry: Reg) -> Option<usize> {
+   let mut found = None;
+   follow(isa, steps, entry, |step, holds| {
+      if found.is_none() && base(step.op).is_some_and(holds) {
+         found = Some(step.at);
+      }
+   });
+   found
+}
+
+/// The register `op` reads or writes memory through.
+#[must_use]
+pub const fn base(op: Op) -> Option<Reg> {
+   match op {
+      Op::Load { base, .. }
+      | Op::LoadIndexed { base, .. }
+      | Op::Store { base, .. }
+      | Op::LoadPair { base, .. }
+      | Op::StorePair { base, .. }
+      | Op::VecLoad { base, .. }
+      | Op::VecStore { base, .. }
+      | Op::VecLoadPair { base, .. }
+      | Op::VecStorePair { base, .. }
+      | Op::CmpMem { base, .. }
+      | Op::TestMem { base, .. }
+      | Op::Atomic { base, .. } => Some(base),
+      _ => None,
+   }
 }

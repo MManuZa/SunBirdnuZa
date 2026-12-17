@@ -167,16 +167,30 @@ impl Session {
 
    /// Runs `call` on the caller's thread within [`BLOCKING_BUDGET`]. `None`
    /// when the store is gone, busy past [`LOCK_WAIT`], or trapped.
-   #[expect(
-      clippy::significant_drop_tightening,
-      reason = "`live` moves into `release`, which drops it"
-   )]
    pub(crate) fn blocking<R>(
       self: &Arc<Self>,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
    ) -> Option<R> {
+      let live = self.hold(Some(LOCK_WAIT))?;
+      self.run_held(live, call)
+   }
+
+   /// Like [`Self::blocking`], returning `None` immediately when the session
+   /// lock is held so UI threads never wait on plugins.
+   pub(crate) fn try_blocking<R>(
+      self: &Arc<Self>,
+      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+   ) -> Option<R> {
+      let live = self.try_hold()?;
+      self.run_held(live, call)
+   }
+
+   fn run_held<R>(
+      self: &Arc<Self>,
+      mut live: Held<'_>,
+      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+   ) -> Option<R> {
       let host = host()?;
-      let mut live = self.hold(Some(LOCK_WAIT))?;
       let Live { store, instance } = live.as_mut()?;
       let instance = Arc::clone(instance);
       store.data_mut().blocking = true;
@@ -204,6 +218,20 @@ impl Session {
          self.schedule();
       }
       value
+   }
+
+   fn try_hold(&self) -> Option<Held<'_>> {
+      let mut held = self.held.try_lock().ok()?;
+      if *held {
+         return None;
+      }
+      let live = self.live.try_lock().ok()?;
+      *held = true;
+      drop(held);
+      Some(Held {
+         session: self,
+         live:    ManuallyDrop::new(live),
+      })
    }
 
    /// Holds the store once its holder lets go, waiting `wait` at most.

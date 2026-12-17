@@ -10,6 +10,8 @@ use std::sync::{
    },
 };
 
+use phoenix_runtime::FolderAct;
+
 #[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
 use crate::{
    avatar_viewer,
@@ -23,6 +25,7 @@ use crate::{
       self,
       Count,
    },
+   folder_icons,
    forward,
    reactions,
    roles,
@@ -45,6 +48,7 @@ pub enum Hold {
    FavoriteMedia,
    StreamQuality,
    CollapsedChannels,
+   FolderColumn,
    ExpandRoles,
    StayAfterForward,
    OpenUnloadedUsers,
@@ -56,11 +60,14 @@ pub enum Hold {
    HiddenRow(composer::Row),
    NoF1,
    Spotify(Tweak),
+   SpotifyPremium,
    WheelLineHeight,
    NativeTitlebar,
    NoMessageFade,
    CtrlEnterSend,
    GifPaste,
+   PlainFolders,
+   Folders(FolderAct),
 }
 
 struct Held {
@@ -79,6 +86,7 @@ impl Hold {
          Self::FavoriteMedia => "favorite media",
          Self::StreamQuality => "stream quality",
          Self::CollapsedChannels => "channel sidebar",
+         Self::FolderColumn => "server folder column",
          Self::ExpandRoles => "profile roles",
          Self::StayAfterForward => "forwarding",
          Self::OpenUnloadedUsers => "user links",
@@ -90,11 +98,14 @@ impl Hold {
          Self::HiddenRow(_) => "DM list rows",
          Self::NoF1 => "F1 key",
          Self::Spotify(_) => "Spotify",
+         Self::SpotifyPremium => "Spotify profile",
          Self::WheelLineHeight => "scroll wheel",
          Self::NativeTitlebar => "titlebar",
          Self::NoMessageFade => "message fade",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
+         Self::PlainFolders => "server folders",
+         Self::Folders(_) => "server folder toggles",
       }
    }
 }
@@ -134,6 +145,7 @@ fn note(owner: &str, hold: Hold, taken: bool) {
 pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
+      Hold::FolderColumn => crate::folder_column::ready(),
       Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
@@ -157,10 +169,13 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => crate::gif_paste::ready(),
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       Hold::GifPaste => false,
+      Hold::PlainFolders => folder_icons::plain_ready(),
+      Hold::Folders(_) => crate::folder_toggle::ready(),
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
       Hold::Spotify(tweak) => spotify::acquire(tweak),
+      Hold::SpotifyPremium => crate::discord::rewrites_responses(),
       Hold::AvatarViewer => avatar_viewer::ready(),
       #[cfg(x86_desktop)]
       Hold::FavoriteMedia => crate::favorite_media::ready(),
@@ -229,11 +244,15 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::QuickReactions(_) => reactions_gone = true,
          Hold::AvatarViewer
          | Hold::FavoriteMedia
+         | Hold::FolderColumn
          | Hold::NoMessageFade
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
+         | Hold::PlainFolders
+         | Hold::Folders(_)
          | Hold::StreamQuality
+         | Hold::SpotifyPremium
          | Hold::SuperReactions
          | Hold::HiddenCalls
          | Hold::HiddenRow(_)
@@ -269,6 +288,7 @@ fn apply(held: &[Held]) {
       if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
    }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
+   crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
    #[cfg(x86_desktop)]
    crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
    #[cfg(target_os = "linux")]
@@ -279,7 +299,14 @@ fn apply(held: &[Held]) {
    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
    #[cfg(any(x86_desktop, arm64_desktop))]
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
+   crate::folder_toggle::set(held.iter().filter_map(|entry| {
+      if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
+   }));
+   folder_icons::show_plain(held.iter().any(|entry| entry.hold == Hold::PlainFolders));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
+   phoenix_runtime::discord::premium_spotify(
+      held.iter().any(|entry| entry.hold == Hold::SpotifyPremium),
+   );
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
    composer::hide_rows(held.iter().filter_map(|entry| {

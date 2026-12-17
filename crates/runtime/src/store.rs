@@ -5,6 +5,7 @@
 
 #[cfg(feature = "sqlite")] use std::time::Duration;
 use std::{
+   env,
    fs,
    path::{
       Path,
@@ -19,6 +20,7 @@ use std::{
 #[cfg(feature = "sqlite")]
 use rusqlite::{
    Connection,
+   config::DbConfig,
    OpenFlags,
    params_from_iter,
    types::ValueRef,
@@ -111,11 +113,11 @@ pub enum StoreError {
 /// The cache of the account Phoenix shows.
 ///
 /// Desktop keeps every signed-in account syncing, so the newest write can be
-/// any of them: it names the one in front in `device_prefs.json`. Otherwise,
-/// the account written to last.
+/// any of them: it names the one in front in `session.json`. Otherwise, the
+/// account written to last.
 pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
    let dir = files.join("store");
-   if let Some(path) = main_account(files)
+   if let Some(path) = front_account(files)
       .map(|id| dir.join(id).join("cache.sqlite"))
       .filter(|path| path.is_file())
    {
@@ -132,19 +134,56 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
       .ok_or(StoreError::Missing { dir })
 }
 
-/// Desktop's `desktop.main_account`, the account switched to last.
+/// The account Desktop runs, `session.json`'s user.
+///
+/// Desktop starts with it and its switcher rewrites it. `desktop.main_account`
+/// in `device_prefs.json` is read only without one, since Desktop leaves it
+/// naming an account it no longer runs, such as one whose token is gone.
+/// Desktop on Windows moves `session.json` into `%APPDATA%\DiscordPhoenix`
+/// and keeps it in the data root on a run that can't, so the newer copy wins.
 #[must_use]
-pub fn main_account(files: &Path) -> Option<String> {
+pub fn front_account(files: &Path) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Session {
+      user_id: String,
+   }
+
    #[derive(serde::Deserialize)]
    struct Prefs {
       #[serde(rename = "desktop.main_account")]
       main_account: Option<String>,
    }
-   let prefs: Prefs =
-      serde_json::from_slice(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
+
+   let roaming = env::var_os("LIBDISCORD_ROAMING_DIR")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from)
+      .or_else(|| {
+         cfg!(windows)
+            .then(|| env::var_os("APPDATA"))
+            .flatten()
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
+      });
+   let session = [Some(files.to_path_buf()), roaming]
+      .into_iter()
+      .flatten()
+      .filter_map(|dir| {
+         let path = dir.join("session.json");
+         let written = fs::metadata(&path).ok()?.modified().ok()?;
+         let session = serde_json::from_slice::<Session>(&fs::read(&path).ok()?).ok()?;
+         Some((written, session.user_id))
+      })
+      .max()
+      .map(|(_, id)| id);
+   let main = || {
+      fs::read(files.join("device_prefs.json"))
+         .ok()
+         .and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok())
+         .and_then(|prefs| prefs.main_account)
+   };
    // An id, never a path.
-   prefs
-      .main_account
+   session
+      .or_else(main)
       .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
@@ -243,9 +282,10 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
 /// On Linux and iOS, file locks belong to the process, so this second SQLite
 /// inside Phoenix's process would take Phoenix's WAL locks as free, reset the
 /// shared `-shm` index Phoenix has mapped (a `SIGBUS` in Phoenix's database
-/// thread on Linux), and drop Phoenix's locks on close. `immutable` takes no
-/// locks and never opens the WAL or `-shm`, at the cost of not seeing writes
-/// Phoenix has not checkpointed yet.
+/// thread on Linux), and drop Phoenix's locks on close. The `unix-none` VFS
+/// takes no locks, and in exclusive mode SQLite indexes the WAL in its own
+/// memory and never opens `-shm`. `immutable` would skip the WAL too, which
+/// holds every table of a new account until Phoenix's first checkpoint.
 #[cfg(feature = "sqlite")]
 fn open(database: &Path) -> rusqlite::Result<Connection> {
    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -257,10 +297,14 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
       .replace('%', "%25")
       .replace('?', "%3f")
       .replace('#', "%23");
-   Connection::open_with_flags(
-      format!("file:{path}?immutable=1"),
+   let conn = Connection::open_with_flags(
+      format!("file:{path}?vfs=unix-none"),
       flags | OpenFlags::SQLITE_OPEN_URI,
-   )
+   )?;
+
+   conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+   conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+   Ok(conn)
 }
 
 /// [`query`] over a bundled SQLite, for platforms that have no SQLite of their
@@ -313,7 +357,7 @@ mod tests {
    use super::*;
 
    #[test]
-   fn database_prefers_the_main_account() {
+   fn database_prefers_the_account_in_front() {
       let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));
       let _ = fs::remove_dir_all(&files);
       let cache = |id: &str, age: u64| {
@@ -327,6 +371,7 @@ mod tests {
       };
       let front = cache("1", 60);
       let newest = cache("2", 0);
+      cache("3", 120);
       assert_eq!(database(&files).unwrap(), newest);
       let prefs = |main: &str| {
          fs::write(
@@ -337,10 +382,17 @@ mod tests {
       };
       prefs("1");
       assert_eq!(database(&files).unwrap(), front);
-      for unusable in ["3", "../2", ""] {
+      for unusable in ["4", "../2", ""] {
          prefs(unusable);
          assert_eq!(database(&files).unwrap(), newest);
       }
+      prefs("3");
+      fs::write(
+         files.join("session.json"),
+         r#"{"user_id":"1","server_time_ms":1}"#,
+      )
+      .unwrap();
+      assert_eq!(database(&files).unwrap(), front);
       fs::remove_dir_all(&files).unwrap();
    }
 }

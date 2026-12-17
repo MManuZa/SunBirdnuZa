@@ -30,7 +30,10 @@ use crate::{
    WasmGifAction,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::{
+         exports::sunbird::plugin::voice_join_handler::Verdict as VoiceVerdict,
+         sunbird::plugin::ui,
+      },
       entities::{
          Doc,
          Lease,
@@ -321,6 +324,120 @@ const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapMod
       (Some(ui::TapModifier::Shift), Some(held)) => held.shift,
       _ => true,
    }
+}
+
+#[derive(Clone)]
+struct VoiceJoin {
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static VOICE_JOINS: Mutex<Vec<VoiceJoin>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's voice join hook on, so a last
+/// removal racing a first addition can't leave it off.
+pub(crate) fn add_voice_join(
+   id: u64,
+   session: Weak<Session>,
+   tag: u32,
+) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut hooks = lock(&VOICE_JOINS);
+   if hooks.is_empty() {
+      platform.voice_joins(true).map_err(refusal)?;
+   }
+   hooks.push(VoiceJoin { id, session, tag });
+   drop(hooks);
+   Ok(())
+}
+
+pub(crate) fn remove_voice_join(id: u64) {
+   let mut hooks = lock(&VOICE_JOINS);
+   hooks.retain(|hook| hook.id != id);
+   if hooks.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.voice_joins(false);
+   }
+}
+
+#[must_use]
+pub fn voice_join(channel: u64) -> bool {
+   let hooks = lock(&VOICE_JOINS).clone();
+   for hook in hooks {
+      let Some(session) = hook.session.upgrade() else {
+         continue;
+      };
+      let allowed = session
+         .blocking(async |accessor, exports| {
+            let Some(handler) = exports.voice.as_ref() else {
+               return Ok(true);
+            };
+            let verdict = handler
+               .call_on_voice_join_request(accessor, hook.tag, channel)
+               .await?;
+            Ok(verdict == VoiceVerdict::Keep)
+         })
+         .unwrap_or(true);
+      if !allowed {
+         return false;
+      }
+   }
+   true
+}
+
+/// Plugins asking about single clicks, as `(mount id, session, tag)`.
+static CLICKS: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's clicks on, like [`add_tap`].
+pub(crate) fn add_click(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut clicks = lock(&CLICKS);
+   if clicks.is_empty() {
+      platform.message_clicks(true).map_err(refusal)?;
+   }
+   clicks.push((id, session, tag));
+   drop(clicks);
+   Ok(())
+}
+
+pub(crate) fn remove_click(id: u64) {
+   let mut clicks = lock(&CLICKS);
+   clicks.retain(|(click, ..)| *click != id);
+   if clicks.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.message_clicks(false);
+   }
+}
+
+/// Asks every plugin, so one that only watches still hears a click another
+/// takes.
+#[must_use]
+pub fn clicked(message: &str) -> bool {
+   let clicks = lock(&CLICKS).clone();
+   let lease = lease_of(message);
+   let mut taken = false;
+   for (_, session, tag) in clicks {
+      let Some(session) = session.upgrade() else {
+         continue;
+      };
+      let root = lease.root();
+      let took = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.click.as_ref() else {
+            return Ok(false);
+         };
+         let message = accessor.with(|mut access| access.get().table.push(root))?;
+         let borrowed = Resource::new_borrow(message.rep());
+         let took = handler.call_message_clicked(accessor, tag, borrowed).await;
+         accessor.with(|mut access| access.get().table.delete(message))?;
+         took
+      });
+      taken |= took == Some(true);
+   }
+   lease.end();
+   taken
 }
 
 fn lease_of(message: &str) -> Lease {

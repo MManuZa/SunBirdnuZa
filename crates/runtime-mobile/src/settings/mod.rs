@@ -16,6 +16,7 @@ mod plugin;
 mod render;
 mod rows;
 pub mod theme;
+mod themes;
 mod tree;
 #[cfg(target_os = "android")] mod updater;
 
@@ -32,6 +33,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicU64,
          Ordering,
       },
       mpsc::{
@@ -82,6 +84,8 @@ const ICON_RELOAD: &str = "res://ic_mana_puzzle_piece_retry";
 const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
 const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
 const ICON_FILE: &str = "res://ic_mana_image_file_up";
+const ICON_THEMES: &str = "res://ic_mana_paintbrush_thick";
+const ICON_EXPORT: &str = "res://ic_mana_cloud_upload";
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
 /// last render, which every install follows with a fresh one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,9 +98,19 @@ enum Press {
    EditCode(usize),
    SaveCode(usize),
    PickFile,
+   /// Copies the plugin list, and applies one the user picks.
+   ExportList,
+   ImportList,
    /// Installs or uninstalls a plugin the site lists, by its index in
    /// [`phoenix_runtime::update::catalog`].
    Listed(usize),
+   /// The same for a plugin one of [`phoenix_runtime::repos::list`] lists, by
+   /// the repository's index there and the plugin's in its index.
+   RepoListed(usize, usize),
+   /// Removes a repository, by its index in [`phoenix_runtime::repos::list`].
+   RemoveRepo(usize),
+   /// Fetches every repository's plugin list again.
+   RefetchRepos,
    Toggle(usize),
    Reload(usize),
    Uninstall(usize),
@@ -116,10 +130,24 @@ enum Press {
    StartDiscordUpdate,
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
+   OpenThemes,
+   /// A theme's page, by its index in [`crate::themes::looks::list`].
+   OpenTheme(usize),
+   /// Shows a theme by the same index, or Discord's colors when it is showing.
+   ToggleTheme(usize),
+   DeleteTheme(usize),
+   /// A press on `@param` `at` of theme `theme`, by their indexes in the list
+   /// and its params: its switch, or option `option` of its select.
+   ThemeParam(usize, usize, usize),
+   PickTheme,
    ToggleStaff,
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
    ToggleChannel,
+   /// Whether the install page leaves out the plugins that are already on.
+   ToggleHideInstalled,
+   /// A plugin's row under Sunbird's in Discord's Settings list, by its id.
+   PluginEntry(u64),
    Back,
 }
 
@@ -131,6 +159,8 @@ enum PageKind {
    Plugin(usize),
    Code(usize),
    DiscordUpdate,
+   Themes,
+   Theme(usize),
 }
 
 /// What the UI thread hands to the worker. UI ops must not be sent from the
@@ -142,8 +172,9 @@ enum Job {
    Draft(Field, String),
    Submit(Field),
    Log,
-   /// The file picker's answer.
+   /// The file picker's answer, for a plugin or a theme.
    Picked(crate::picker::Picked),
+   PickedTheme(crate::picker::Picked),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -154,6 +185,11 @@ enum Job {
 enum Field {
    Eval,
    Install,
+   ThemeUrl,
+   /// A number or color `@param`, indexed like [`Press::ThemeParam`].
+   ThemeParam(usize, usize),
+   /// A plugin repository to add.
+   Repository,
    /// A text or number setting, indexed like [`Press::Setting`].
    Setting(usize, usize),
    /// A plugin's code, by its index in [`phoenix_runtime::plugins`].
@@ -233,6 +269,14 @@ struct Settings {
    force_seq:      i64,
    /// What the last install did, shown on the install page.
    install_status: Option<(String, i64)>,
+   /// What the last theme import or delete did, shown on the Themes page.
+   theme_status:   Option<(String, i64)>,
+   /// Site plugins downloading now, whose rows offer no button meanwhile.
+   installing:     Vec<String>,
+   /// Whether the install page leaves out the plugins that are already installed.
+   hide_installed: bool,
+   /// Whether a repository is being added now. Only one is at a time.
+   adding_repo:    bool,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -252,6 +296,10 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       log_rows:       HashMap::new(),
       force_seq:      1 << 40,
       install_status: None,
+      theme_status:   None,
+      installing:     Vec::new(),
+      hide_installed: false,
+      adding_repo:    false,
    })
 });
 
@@ -288,7 +336,7 @@ pub fn start() {
          act(&job);
          let plugins = matches!(
             job,
-            Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::Refresh
+            Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
          let ops = {
@@ -307,7 +355,11 @@ pub fn start() {
                   .collect::<Vec<_>>();
                state.drafts.retain(|field, _| {
                   match *field {
-                     Field::Eval | Field::Install => true,
+                     Field::Eval
+                     | Field::Install
+                     | Field::Repository
+                     | Field::ThemeUrl
+                     | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
                         old.get(index)
                            .is_some_and(|name| names.get(index).is_some_and(|new| new == name))
@@ -347,6 +399,58 @@ fn open_discord_update() {
    }
 }
 
+/// A plugin's row under Sunbird's in Discord's Settings list
+/// (`phoenix.ui.addSettingsEntry`).
+struct PluginEntry {
+   id:     u64,
+   plugin: String,
+   label:  String,
+   icon:   String,
+}
+
+static ENTRIES: Mutex<Vec<PluginEntry>> = Mutex::new(Vec::new());
+
+/// Adds `plugin`'s row, shown from the next time Settings opens. Returns its
+/// id, which its presses carry.
+pub fn add_entry(plugin: String, label: String, icon: Option<String>) -> u64 {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(PluginEntry {
+         id,
+         plugin,
+         label,
+         icon: icon.unwrap_or_else(|| ICON_PLUGIN.to_owned()),
+      });
+   id
+}
+
+pub fn remove_entry(id: u64) {
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|entry| entry.id != id);
+}
+
+pub fn forget_entries(plugin: &str) {
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|entry| entry.plugin != plugin);
+}
+
+/// The rows plugins added, as `(id, label, icon)` in the order they came.
+fn plugin_entries() -> Vec<(u64, String, String)> {
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .map(|entry| (entry.id, entry.label.clone(), entry.icon.clone()))
+      .collect()
+}
+
 /// Rebuilds the open pages, for state that changed outside them.
 pub fn refresh() {
    if let Some(worker) = WORKER.get() {
@@ -366,10 +470,19 @@ pub fn log_changed() {
    }
 }
 
-/// Hands the file picker's answer to the worker.
+/// Hands the file picker's answer for a plugin to the worker.
 pub fn picked(picked: crate::picker::Picked) {
+   send(Job::Picked(picked));
+}
+
+/// Hands the file picker's answer for a theme to the worker.
+pub fn picked_theme(picked: crate::picker::Picked) {
+   send(Job::PickedTheme(picked));
+}
+
+fn send(job: Job) {
    if let Some(worker) = WORKER.get()
-      && worker.send(Job::Picked(picked)).is_err()
+      && worker.send(job).is_err()
    {
       log::warn!("settings: the worker stopped");
    }

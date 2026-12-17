@@ -8,9 +8,14 @@ use std::{
    path::Path,
    str::FromStr,
    sync::Arc,
+   time::Instant,
 };
 
 use phoenix_hook::image::Image;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use rquickjs::{
    Ctx,
    Object,
@@ -40,8 +45,25 @@ use crate::{
    },
 };
 
-/// Where a wasm plugin's button goes.
+/// A Discord build and the `web/discord.json` `distros` key of the client
+/// running it, `linux-aarch64`.
+#[derive(Clone, Debug)]
+pub struct DiscordBuild {
+   pub build:  String,
+   pub distro: &'static str,
+}
+
+/// What `phoenix.discord.voice` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceAction {
+   ToggleMute,
+   ToggleDeafen,
+   Leave,
+}
+
+/// Where a wasm plugin's button goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MountSlot {
    ComposerActions,
    /// The account row at the foot of the channel list, ahead of Mute.
@@ -122,7 +144,7 @@ pub enum UiRefusal {
 }
 
 /// A switch that stays on while any plugin holds it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tweak {
    HideFriendRequestCount,
    HideMessageRequestCount,
@@ -131,6 +153,8 @@ pub enum Tweak {
    SaveAvatars,
    FavoriteMedia,
    CollapseChannels,
+   /// Open server folders show in a column beside the server rail.
+   FolderColumn,
    /// Keeps the profile popout's role list drawn whole.
    ExpandProfileRoles,
    StayAfterForward,
@@ -145,6 +169,8 @@ pub enum Tweak {
    NoHaptics,
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
+   /// Discord offers Listen Along on a free Spotify account.
+   SpotifyFreeListenAlong,
    UnlockStreamQuality,
    /// Wheel scrolling in the message and DM lists goes GPUI's line height per
    /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
@@ -156,10 +182,31 @@ pub enum Tweak {
    /// A GIF chosen in the picker goes into the message box instead of being
    /// sent.
    GifPaste,
+   /// A collapsed server folder shows the glyph of an open one, not its
+   /// servers' icons.
+   PlainFolderIcons,
+   /// Server folders open and close as the selection moves.
+   Folders(FolderAct),
    /// The message hover bar shows this many quick reactions.
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
    SoundVolume(u8),
+   StreamCodecs(crate::codecs::Preferences),
+}
+
+/// What a [`Tweak::Folders`] does to server folders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderAct {
+   /// Selecting a server outside every folder, or no server, closes them all.
+   CloseOutside,
+   /// Pressing Home closes every folder.
+   CloseOnHome,
+   /// Opening a folder closes the others.
+   CloseOthers,
+   /// Selecting a server in an open folder closes that folder.
+   CloseSelected,
+   /// Selecting a server in a closed folder opens that folder.
+   ForceOpen,
 }
 
 /// The name of [`Tweak::QuickReactions`] before its count, like
@@ -180,6 +227,7 @@ impl FromStr for Tweak {
          "save-avatars" => Self::SaveAvatars,
          "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
+         "folder-column" => Self::FolderColumn,
          "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-f1" => Self::NoF1,
@@ -189,12 +237,22 @@ impl FromStr for Tweak {
          "no-haptics" => Self::NoHaptics,
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
+         "spotify-free-listen-along" => Self::SpotifyFreeListenAlong,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
          "wheel-line-height" => Self::WheelLineHeight,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
+         "plain-folder-icons" => Self::PlainFolderIcons,
+         "folder-close-outside" => Self::Folders(FolderAct::CloseOutside),
+         "folder-close-home" => Self::Folders(FolderAct::CloseOnHome),
+         "folder-close-others" => Self::Folders(FolderAct::CloseOthers),
+         "folder-close-selected" => Self::Folders(FolderAct::CloseSelected),
+         "folder-force-open" => Self::Folders(FolderAct::ForceOpen),
          _ => {
+            if let Some(options) = name.strip_prefix("stream-codecs:") {
+               return options.parse().map(Self::StreamCodecs);
+            }
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
             }
@@ -297,6 +355,60 @@ pub struct ShortcutSpec {
    pub alt:   bool,
 }
 
+impl ShortcutSpec {
+   /// How the keys read on a settings page and as a shortcut setting saves
+   /// them, like `Ctrl+Shift+T`.
+   #[must_use]
+   pub fn label(&self) -> String {
+      let mac = cfg!(target_os = "macos");
+      let mut parts = Vec::new();
+      if self.ctrl {
+         parts.push(if mac { "Cmd" } else { "Ctrl" }.to_owned());
+      }
+      if self.alt {
+         parts.push(if mac { "Option" } else { "Alt" }.to_owned());
+      }
+      if self.shift {
+         parts.push("Shift".to_owned());
+      }
+      let mut chars = self.key.chars();
+      parts.push(
+         chars
+            .next()
+            .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect()),
+      );
+      parts.join("+")
+   }
+
+   /// Reads a [`Self::label`] back in any case, `None` without one key or
+   /// without Ctrl or Alt.
+   #[must_use]
+   pub fn parse(text: &str) -> Option<Self> {
+      let (mut ctrl, mut shift, mut alt, mut key) = (false, false, false, None);
+      for part in text.split('+') {
+         match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "cmd" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            "" => return None,
+            other => {
+               if key.replace(other.to_owned()).is_some() {
+                  return None;
+               }
+            },
+         }
+      }
+      (ctrl || alt).then(|| {
+         Some(Self {
+            key: key?.into(),
+            ctrl,
+            shift,
+            alt,
+         })
+      })?
+   }
+}
+
 /// A wasm plugin's profile tab, as platforms see it.
 #[derive(Clone, Debug)]
 pub struct WasmTab {
@@ -306,6 +418,53 @@ pub struct WasmTab {
    pub priority: i32,
 }
 
+/// How a floating panel opens, beside the [`PageSpec`] it draws.
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "the flags of the WIT record it carries"
+)]
+#[derive(Clone, Copy, Debug)]
+pub struct FloatingPanelLook {
+   /// How wide the card is drawn, and what the plugin bounds that to. None
+   /// either way is unbounded.
+   pub width:         PanelWidth,
+   pub min_width:     Option<f32>,
+   pub max_width:     Option<f32>,
+   /// Window-relative pixels of its top-left corner, or the host's own
+   /// corner without them.
+   pub at:            Option<(f32, f32)>,
+   pub minimized:     bool,
+   /// Whether a press anywhere on it drags it, not only its header.
+   pub drag_anywhere: bool,
+   /// Which header controls it draws.
+   pub minimizable:   bool,
+   pub closable:      bool,
+   /// How tall its body may grow before it scrolls.
+   pub max_height:    PanelHeight,
+}
+
+/// How tall a floating panel's body may grow before it scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelHeight {
+   /// The host's own cap, just over half the window.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// No cap: as tall as its nodes, which then never scroll.
+   Fit,
+}
+
+/// How wide a floating panel's card is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelWidth {
+   /// The host's own width.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// As wide as its widest row, bounded only by `min_width` and `max_width`.
+   Fit,
+}
+
 /// A wasm plugin's page: its title and the node tree it built.
 #[derive(Clone, Debug)]
 pub struct PageSpec {
@@ -313,6 +472,9 @@ pub struct PageSpec {
    pub root:   PageNode,
    /// Set when the plugin opened it as a dialog.
    pub dialog: Option<DialogSpec>,
+   /// A second tree, drawn in a floating panel's header beside the collapse
+   /// and close controls. Other surfaces ignore it.
+   pub header: Option<PageNode>,
 }
 
 /// What makes a page a dialog.
@@ -386,6 +548,43 @@ pub enum TextStyle {
    Heading,
    Label,
    Code { highlight: bool },
+}
+
+/// Whether a track's span and its count of steps stay inside a float, taken
+/// in f64 because both overflow in f32 while the bounds are finite: a span
+/// wider than `f32::MAX` divides every fraction by infinity, and a step that
+/// fine snaps every value to one end.
+pub fn divides(min: f32, max: f32, step: f32) -> bool {
+   let span = f64::from(max) - f64::from(min);
+   span <= f64::from(f32::MAX) && (step <= 0.0 || span / f64::from(step) <= f64::from(f32::MAX))
+}
+
+/// Whether a track the platform draws itself can reach both of its bounds
+/// in steps of `step` (zero for none).
+///
+/// It [`divides`], and its span is a whole number of steps whose last lands
+/// on `max` as a float does (0 to 7 by 3 ends at 6), or rounds past it, which
+/// a track clamps (-1 to 0 by 0.1 ends at 1.5e-8). The count is let off by a
+/// millionth of itself, as 0.1 does not divide 1 exactly in a float.
+#[must_use]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "the track reports its top in f32, so that is where it has to equal max"
+)]
+pub fn steps_fit(min: f32, max: f32, step: f32) -> bool {
+   /// How far a step count may fall off a whole number, per step.
+   const SLACK: f64 = 1.0e-6;
+   if !divides(min, max, step) {
+      return false;
+   }
+   if step <= 0.0 {
+      return true;
+   }
+   let steps = (f64::from(max) - f64::from(min)) / f64::from(step);
+   let whole = steps.round();
+   whole >= 1.0
+      && (steps - whole).abs() <= SLACK * whole
+      && f64::mul_add(whole, f64::from(step), f64::from(min)) as f32 >= max
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,6 +667,16 @@ pub enum PageKind {
       value: f32,
       marks: Vec<SliderMark>,
    },
+   /// Two thumbs on one track over `min..=max` in `step`s, the low end kept
+   /// under the high one. A drag reports [`PageEvent::Dragged`]. Drawn by the
+   /// platform itself, so it carries no marks.
+   Range {
+      min:    f32,
+      max:    f32,
+      step:   f32,
+      low:    f32,
+      high:   f32,
+   },
    /// A radio group. Picks report [`PageEvent::Typed`] like a select.
    Radio {
       entries:  Vec<SelectEntry>,
@@ -492,13 +701,14 @@ pub struct SliderMark {
    pub label: Option<String>,
 }
 
-/// A page control only the client's own component draws, which a platform
-/// offers where it has that component.
+/// A page control a platform draws only where it can: most are the client's
+/// own component, so a platform offers them where it has that component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageControl {
    Segmented,
    Progress,
    Slider,
+   Range,
    Radio,
    Checkbox,
    Badge,
@@ -510,6 +720,14 @@ pub enum PageEvent {
    Pressed(u32),
    Toggled(u32, bool),
    Typed(u32, String),
+   /// A range's pair in its own units, with the scale the drag was drawn on,
+   /// so a drag on a scale the plugin has since replaced is dropped.
+   Dragged {
+      node:  u32,
+      low:   f32,
+      high:  f32,
+      scale: [u32; 3],
+   },
    Dismissed,
 }
 
@@ -644,6 +862,16 @@ pub struct TapModifiers {
    pub shift: bool,
 }
 
+/// Keys held down in Discord's window, as a click on a message saw them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "each field is one key")]
+pub struct HeldKeys {
+   pub backspace: bool,
+   pub shift:     bool,
+   pub ctrl:      bool,
+   pub alt:       bool,
+}
+
 /// What a phone draws in place of gg sans.
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
@@ -655,6 +883,7 @@ pub enum Face {
 /// A hold a platform handed out, which it takes back by the same value.
 #[derive(Clone, Copy, Debug)]
 pub enum Holding {
+   StreamCodecs(u64),
    Tweak(u64),
    Hidden(u64),
 }
@@ -734,10 +963,29 @@ pub trait Platform: Sync {
    /// Opens Phoenix's `OAuth2` authorize flow and returns the redirect URL.
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError>;
 
-   /// Runs libdiscord's command `request` (`{"type": name, ...args}`) and
-   /// returns its JSON reply, on clients that have the command layer.
-   fn command(&self, _name: &str, _request: &str) -> Result<String, DiscordError> {
-      Err(DiscordError::NoCommands)
+   /// Marks each server in `guilds` read the way the client's own Mark As
+   /// Read does.
+   fn mark_read(&self, _guilds: &[u64]) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Changes whether the account shares the games it plays, through Discord's
+   /// own user settings update. Desktop only.
+   fn set_game_activity(&self, _shown: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Turns the account's switch `key`, a dotted settings key like
+   /// `status.show_current_game`, on or off through Discord's own user
+   /// settings update. Desktop only.
+   fn set_account_switch(&self, _key: &str, _on: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Mutes, deafens or leaves voice the way Discord's own buttons do.
+   /// Desktop only.
+   fn voice(&self, _action: VoiceAction) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
    }
 
    /// The account in front, on a platform that keeps several signed in at
@@ -781,6 +1029,10 @@ pub trait Platform: Sync {
    /// Runs first in every gateway handler call, with the store it received.
    fn gateway(&self, store: *mut c_void);
 
+   /// Hands a queued gateway event to every open gateway until `expires`, where
+   /// the platform can, instead of waiting for the next dispatch.
+   fn deliver(&self, _event: &str, _data: &str, _expires: Instant) {}
+
    /// A plugin hook changed the text of a message from `original` to `shown`.
    fn rewritten(&self, _original: String, _shown: String) {}
 
@@ -818,7 +1070,13 @@ pub trait Platform: Sync {
 
    /// The Discord build this runs in, as `web/discord.json` and the site's
    /// `discord_loaders` name it, when the platform reads one.
-   fn discord_build(&self) -> Option<String> {
+   fn discord_build(&self) -> Option<DiscordBuild> {
+      None
+   }
+
+   /// The UTC day the running Discord's source was committed, `YYYY-MM-DD`,
+   /// which plugins' `min-discord` is compared to, when the platform reads one.
+   fn discord_date(&self) -> Option<String> {
       None
    }
 
@@ -897,6 +1155,22 @@ pub trait Platform: Sync {
 
    fn remove_user_panel(&self, _id: u64) {}
 
+   /// Draws `page` as a floating panel over Discord's own window. Desktop
+   /// only, and `close_page` and `update_page` take it as any page.
+   fn open_floating_panel(
+      &self,
+      _id: u64,
+      _page: &PageSpec,
+      _look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Changes an open floating panel in place. Desktop only.
+   fn set_floating_panel(&self, _id: u64, _look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].
    fn open_page(&self, _id: u64, _page: &PageSpec) -> Result<(), UiRefusal> {
@@ -946,6 +1220,24 @@ pub trait Platform: Sync {
    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns voice channel join interception on or off. On, each user-initiated
+   /// join reaches [`crate::wasm_voice_join`].
+   fn voice_joins(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns single clicks on messages on or off. On, each reaches
+   /// [`crate::wasm_message_click`].
+   fn message_clicks(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// The keys held down in Discord's window right now, `None` where the OS
+   /// can't tell.
+   fn keys_held(&self) -> Option<HeldKeys> {
+      None
    }
 
    /// Whether wasm plugins take `picker`'s presses, through
@@ -1084,4 +1376,29 @@ pub trait Platform: Sync {
    /// Forgets what `decorator` drew for item `id`, or for every item, and
    /// asks it again.
    fn redecorate(&self, _decorator: &WasmDecorator, _id: Option<u64>) {}
+}
+
+#[cfg(test)]
+mod tests {
+   use super::ShortcutSpec;
+
+   #[test]
+   fn a_shortcut_reads_back_what_its_label_says() {
+      let spec = ShortcutSpec {
+         key:   "t".into(),
+         ctrl:  true,
+         shift: true,
+         alt:   false,
+      };
+      let label = spec.label();
+      assert!(label.ends_with("+Shift+T"), "{label}");
+      assert_eq!(ShortcutSpec::parse(&label), Some(spec));
+      assert_eq!(
+         ShortcutSpec::parse("alt + PageDown").map(|spec| spec.key),
+         Some("pagedown".into())
+      );
+      for refused in ["", "T", "Shift+T", "Ctrl+", "Ctrl+A+B", "Ctrl++"] {
+         assert_eq!(ShortcutSpec::parse(refused), None, "{refused}");
+      }
+   }
 }

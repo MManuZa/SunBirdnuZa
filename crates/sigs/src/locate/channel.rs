@@ -2,7 +2,10 @@
 //! button and the channel list's rows, which `phoenix.ui.collapseChannels`,
 //! `addHeaderButton` and `addChannelDecoration` patch.
 
+use std::collections::HashMap;
+
 use iced_x86::Mnemonic;
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
@@ -24,6 +27,7 @@ use crate::{
    locate::{
       CodePatch,
       Frame,
+      clickable::moved_block,
       rows,
       selectable::holders,
    },
@@ -63,6 +67,9 @@ pub struct ChannelSidebar {
    pub column_site:  usize,
    /// `publish(&RootModel, target, &App)`.
    pub publish:      usize,
+   /// `call width` in `Workspace::render`, on builds that inline `publish`
+   /// there (macOS x86-64 2.0.101557).
+   pub publish_site: Option<usize>,
    /// `f32 rail()`, the server rail's width.
    pub rail:         usize,
    pub gate:         HandleGate,
@@ -100,6 +107,10 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       .flat_map(Func::callers)
       .chain(named.iter().copied())
       .collect::<Vec<_>>();
+   let target = [ix.isa.arg(2), ix.isa.arg(3)];
+   // Builds that inline `Entity::read` into the getter load the type name in
+   // the getter's own panic path, and its check branches.
+   let inlined = named.iter().filter(|func| func.size() <= SMALL * 2).copied();
    let mut widths = reads
       .iter()
       .flat_map(Func::callers)
@@ -108,22 +119,22 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
             && matches!(flat_calls(func)[..], [(_, read)] if reads.iter().any(|it| it.start == read))
             && straight(func)
       })
+      .chain(inlined)
+      .filter_map(|width| {
+         let (publishes, columns) = width
+            .callers()
+            .filter(|func| func.size() <= SMALL)
+            .into_iter()
+            .partition::<Vec<_>, _>(|func| passes_stack(ix, func, width.start, target));
+         match (&publishes[..], &columns[..]) {
+            ([publish], [column]) => Some((width, *publish, *column)),
+            _ => None,
+         }
+      })
       .collect::<Vec<_>>();
-   widths.sort_unstable_by_key(|func| func.start);
-   widths.dedup_by_key(|func| func.start);
-   let width = one("sidebar width getter", &widths)?;
-
-   let small = width
-      .callers()
-      .filter(|func| func.size() <= SMALL)
-      .into_iter()
-      .collect::<Vec<_>>();
-   let target = ix.isa.arg(2).ok_or("no third argument register")?;
-   let (publishes, columns) = small
-      .iter()
-      .partition::<Vec<_>, _>(|func| passes_stack(ix, func, width.start, target));
-   let publish = one("sidebar width publish", &publishes)?;
-   let column = one("sidebar column width", &columns)?;
+   widths.sort_unstable_by_key(|(width, ..)| width.start);
+   widths.dedup_by_key(|(width, ..)| width.start);
+   let (width, publish, column) = one("sidebar width getter", &widths)?;
    let rail = flat_calls(&column)
       .into_iter()
       .map(|(_, callee)| callee)
@@ -145,12 +156,13 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
    if ix.func(rail)?.size() > SMALL {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
-   let gate = covered(ix, publish.start)?;
+   let (gate, publish_site) = covered(ix, &publish, width.start)?;
    Ok(ChannelSidebar {
       width: width.start,
       column: column.start,
       column_site,
       publish: publish.start,
+      publish_site,
       rail,
       gate,
    })
@@ -166,34 +178,223 @@ fn straight(func: &Func<'_>) -> bool {
          .any(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_)))
 }
 
-/// Whether `func`'s first call past `width` gets a stack slot in `arg`.
-fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool {
+/// Whether a call past `width` in `func` gets a stack slot in its third or
+/// fourth argument.
+fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, args: [Option<Reg>; 2]) -> bool {
    let steps = func.flat_steps();
    let mut past_width = false;
-   let mut passes = None;
+   let mut passes = false;
    flow::walk(ix.isa, &steps, |_, step, regs| {
       let Op::Call(callee) = step.op else {
          return;
       };
       if callee == width {
          past_width = true;
-      } else if past_width && passes.is_none() {
-         passes = Some(matches!(regs[usize::from(arg)], Val::Stack(_)));
+      } else if past_width {
+         passes |= args
+            .into_iter()
+            .flatten()
+            .any(|reg| matches!(regs.get(usize::from(reg)), Some(Val::Stack(_))));
       }
    });
-   passes == Some(true)
+   passes
+}
+
+/// The calls in `Workspace::render` boxing the server rail's view and the
+/// user panel's, the two views it sizes from the rail's width.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RailBoxes {
+   /// `fn(out: &mut AnyElement, view: &AnyView, style: &mut StyleRefinement,
+   /// cached: bool) -> out`, which boxes a view in `style`.
+   pub boxed: usize,
+   /// The call boxing the rail, `rail() * scale` wide.
+   pub rail:  usize,
+   /// The call boxing the user panel, as wide as the whole sidebar.
+   pub panel: usize,
+}
+
+/// [`RailBoxes`], the two calls to the box helper that each follow a call to
+/// `rail()`.
+///
+/// The render calls `rail()` again before none of its other calls to the
+/// helper, which opens by testing its `cached` flag. A setter called once
+/// after each `rail()` matches every one of them instead.
+pub fn rail_boxes(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<RailBoxes> {
+   let site = match sidebar.gate {
+      HandleGate::Call { site, .. } => site,
+      HandleGate::Field(patch) => patch.site,
+   };
+   let render = ix.function(site).ok_or("sidebar gate outside workspace render")?;
+   let mut rails = 0_usize;
+   let mut seen = HashMap::<usize, (usize, usize)>::new();
+   let mut after = HashMap::<usize, Vec<usize>>::new();
+   for (site, callee) in render.calls_at() {
+      if callee == sidebar.rail {
+         rails += 1;
+         continue;
+      }
+      let (calls, last) = seen.entry(callee).or_default();
+      *calls += 1;
+      if rails > *last {
+         after.entry(callee).or_default().push(site);
+      }
+      *last = rails;
+   }
+   let found = after
+      .into_iter()
+      .filter(|(callee, sites)| sites.len() == 2 && seen[callee].0 > 2 && tests_flag(ix, *callee))
+      .collect::<Vec<_>>();
+   let [(boxed, ref sites)] = found[..] else {
+      return Err(format!(
+         "{} functions are called after each of the rail's widths in {render:?}",
+         found.len()
+      ));
+   };
+   Ok(RailBoxes {
+      boxed,
+      rail: sites[0],
+      panel: sites[1],
+   })
+}
+
+/// The channel column's width as the views around the sidebar read it, from
+/// the width `publish` hands out.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PublishedColumn {
+   /// `f32 column(&RootModel, &App)`, the published width less `rail()` and
+   /// the rail's border. The channel list's rows size themselves from it.
+   pub func:  usize,
+   /// The calls to `func` that add `rail()` back for the sidebar's right edge,
+   /// each right after its own call to `rail()`: the user panel's width and
+   /// the workspace's sums of the views beside each other.
+   pub edges: Vec<usize>,
+}
+
+/// [`PublishedColumn`]: the one small function besides `column` calling a
+/// small reader and then `rail()`, and its calls that follow a `rail()` call.
+///
+/// arm64 builds end it in a jump to an outlined epilogue, which calls nothing.
+pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<PublishedColumn> {
+   let small = |func: usize| ix.func(func).is_ok_and(|func| func.size() <= SMALL);
+   let mut found = ix
+      .func(sidebar.rail)?
+      .flat_callers()
+      .filter(|func| func.size() <= SMALL && func.start != sidebar.column)
+      .into_iter()
+      .filter(|func| {
+         matches!(
+            flat_calls(func)[..],
+            [(_, read), (_, rail)]
+               if rail == sidebar.rail && ![sidebar.width, rail].contains(&read) && small(read)
+         )
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable_by_key(|func| func.start);
+   found.dedup_by_key(|func| func.start);
+   let func = one("published channel column width", &found)?;
+   let mut edges = Vec::new();
+   for site in func.flat_call_sites() {
+      let caller = ix
+         .function(site)
+         .ok_or_else(|| format!("the published column call {site:#x} is in no function"))?;
+      let calls = caller.calls_at();
+      let Some(at) = calls.iter().position(|&(at, _)| at == site) else {
+         continue;
+      };
+      let direct = caller
+         .steps()
+         .iter()
+         .any(|step| step.at == site && matches!(step.op, Op::Call(_)));
+      if direct && at > 0 && calls[at - 1].1 == sidebar.rail {
+         edges.push(site);
+      }
+   }
+   edges.sort_unstable();
+   edges.dedup();
+   if edges.is_empty() {
+      return Err(format!(
+         "no call to the published column {func:?} adds the rail back"
+      ));
+   }
+   Ok(PublishedColumn {
+      func: func.start,
+      edges,
+   })
+}
+
+/// Whether `func` branches on its third argument past the return slot before
+/// calling anything.
+fn tests_flag(ix: &Index<'_>, func: usize) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+   };
+   let (Ok(func), Some(flag)) = (ix.func(func), ix.isa.slot_arg(2)) else {
+      return false;
+   };
+   let head = func.head(16);
+   let Some(branch) = head
+      .iter()
+      .position(|step| matches!(step.op, Op::Branch(_)))
+   else {
+      return false;
+   };
+   if head[..branch].iter().any(flow::calls) {
+      return false;
+   }
+   if let Native::Arm64(Insn::Tbz { rt, .. } | Insn::Cbz { rt, .. }) = head[branch].native {
+      return rt == flag;
+   }
+   let Some(test) = branch.checked_sub(1).map(|at| &head[at]) else {
+      return false;
+   };
+   if !matches!(test.native, Native::X86(Mnemonic::Test | Mnemonic::Cmp)) {
+      return false;
+   }
+   let Some(code) = ix.image.read(test.at, usize::from(test.len)) else {
+      return false;
+   };
+   let insn = Decoder::with_ip(64, code, test.at as u64, DecoderOptions::NONE).decode();
+   let full = insn.op0_register().full_register();
+   full.is_gpr64() && Reg::try_from(full.number()).ok() == Some(flag)
 }
 
 /// The call after `publish`'s in `Workspace::render`, the function loading the
 /// resize handle's id soon after (build 2383 moved the load into a
 /// `sidebar_resize` helper that `Workspace::render` alone calls there), and
-/// its site.
-fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
+/// its site. macOS x86-64 2.0.101557 inlines `publish` into the render, which
+/// then calls the width and, a call or two later, `publish`'s last callee, so
+/// that width call comes back too.
+fn covered(
+   ix: &Index<'_>,
+   publish: &Func<'_>,
+   width: usize,
+) -> Found<(HandleGate, Option<usize>)> {
+   const INLINED: usize = 3;
+   let tail = flat_calls(publish).last().map(|&(_, callee)| callee);
+   let publishes = |calls: &[(usize, usize)], at: usize| {
+      calls[at].1 == publish.start
+         || Some(calls[at].1) == tail
+            && calls[at.saturating_sub(INLINED)..at].iter().any(|&(_, callee)| callee == width)
+   };
    let (mut load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
    let mut render = ix
       .function(load)
       .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
-   if !render.calls().contains(&publish)
+   let render_calls = |render: &Func<'_>| {
+      render
+         .steps()
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Call(callee) => Some((step.at, render.through_outlined(callee)?)),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>()
+   };
+   let direct = render_calls(&render);
+   if !(0..direct.len()).any(|at| publishes(&direct, at))
       && let [site] = ix.call_sites(render.start)[..]
    {
       load = site;
@@ -202,21 +403,21 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
          .ok_or_else(|| format!("the sidebar handle helper's call {site:#x} is in no function"))?;
    }
    let steps = render.steps();
-   let calls = steps
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Call(callee) => Some((step.at, render.through_outlined(callee)?)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   let after = calls
-      .iter()
-      .position(|&(_, callee)| callee == publish)
+   let calls = render_calls(&render);
+   let after = (0..calls.len())
+      .find(|&at| publishes(&calls, at))
       .ok_or_else(|| format!("{render:?} loads the sidebar handle id but never publishes"))?;
+   let inlined = (calls[after].1 != publish.start)
+      .then(|| {
+         calls[after.saturating_sub(INLINED)..after]
+            .iter()
+            .rev()
+            .find(|&&(_, callee)| callee == width)
+            .map(|&(site, _)| site)
+      })
+      .flatten();
    if let Some(patch) = field_gate(ix, &steps, calls[after].0) {
-      return patch.map(HandleGate::Field);
+      return patch.map(|patch| (HandleGate::Field(patch), inlined));
    }
    let &(site, covered) = calls
       .get(after + 1)
@@ -240,7 +441,7 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
          callers.len()
       ));
    }
-   Ok(HandleGate::Call { covered, site })
+   Ok((HandleGate::Call { covered, site }, inlined))
 }
 
 /// The inlined gate: right after the publish at `publish_at` the render loads
@@ -309,7 +510,7 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
          .iter()
          .find(|step| matches!(step.op, Op::Branch(_)))?
    };
-   let stores = steps
+   let mut stores = steps
       .iter()
       .enumerate()
       .filter(|(_, step)| {
@@ -317,6 +518,10 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
             if in_frame(base) && stored == offset)
       })
       .collect::<Vec<_>>();
+   // macOS x86-64 2.0.101557 reuses the flag's slot for a pointer later.
+   if stores.len() > 1 {
+      stores.retain(|(_, step)| matches!(step.op, Op::Store { size: 1, .. }));
+   }
    let [(store_at, store)] = stores[..] else {
       return Some(Err(format!(
          "the sidebar handle flag at sp+{offset:#x} has {} stores",
@@ -477,10 +682,15 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
       .collect::<Vec<_>>();
    let (on_click, button_size) = one("members toolbar click handler", &handlers)?;
    let toolbar_arg = ix.isa.slot_arg(0).ok_or("no toolbar argument register")?;
-   let toolbar_size = one(
-      "members toolbar append copy",
-      &copies_from(ix, &ix.func(append)?.flat_steps(), toolbar_arg),
-   )?;
+   let append_steps = ix.func(append)?.flat_steps();
+   let mut toolbar_copies = copies_from(ix, &append_steps, toolbar_arg);
+   // 101557's arm64 `append` moves the toolbar with `ldp q` and `stp q`.
+   if toolbar_copies.is_empty()
+      && let Some((0, size)) = moved_block(ix.isa, &append_steps)
+   {
+      toolbar_copies.push(size);
+   }
+   let toolbar_size = one("members toolbar append copy", &toolbar_copies)?;
    if on_click + 16 > button_size {
       return Err(format!(
          "the toolbar button click handler +{on_click:#x} sits past its {button_size:#x} bytes"
@@ -571,7 +781,7 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
          }
       };
       let size = match (step.op, step.native) {
-         (Op::Call(_) | Op::Jump(_), _) if holds(from) => imm(len),
+         _ if (flow::calls(step) || matches!(step.op, Op::Jump(_))) && holds(from) => imm(len),
          (_, Native::X86(Mnemonic::Movsb)) if holds(6) => imm(1),
          (_, Native::X86(Mnemonic::Movsq)) if holds(6) => imm(1).map(|words| words * 8),
          _ => None,
@@ -901,6 +1111,16 @@ fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccess
             _ => None,
          }
       };
+      let mut store = |reg: Reg, slot: isize| {
+         found.stores.push((index, slot, regs[usize::from(reg)]));
+         let spilled = args
+            .iter()
+            .zip(&held)
+            .find(|(_, mask)| mask[index] & 1 << reg != 0);
+         found
+            .spills
+            .extend(spilled.map(|(&arg, _)| (index, arg, slot)));
+      };
       match step.op {
          Op::Store {
             value,
@@ -911,23 +1131,25 @@ fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccess
             let Some(slot) = at(base, offset) else {
                return;
             };
-            found.writes.push((index, slot, isize::from(size)));
             if let (Value::Reg(reg), 8) = (value, size) {
-               found.stores.push((index, slot, regs[usize::from(reg)]));
-               let spilled = args
-                  .iter()
-                  .zip(&held)
-                  .find(|(_, mask)| mask[index] & 1 << reg != 0);
-               found
-                  .spills
-                  .extend(spilled.map(|(&arg, _)| (index, arg, slot)));
+               store(reg, slot);
             }
+            found.writes.push((index, slot, isize::from(size)));
          },
          Op::StorePair {
-            base, offset, size, ..
+            values,
+            base,
+            offset,
+            size,
          } => {
-            let write = at(base, offset).map(|slot| (index, slot, 2 * isize::from(size)));
-            found.writes.extend(write);
+            let Some(slot) = at(base, offset) else {
+               return;
+            };
+            if size == 8 {
+               store(values[0], slot);
+               store(values[1], slot + 8);
+            }
+            found.writes.push((index, slot, 2 * isize::from(size)));
          },
          Op::Offset { base, offset, .. } => {
             found.writes.extend(at(base, offset).map(|slot| (index, slot, 0)));

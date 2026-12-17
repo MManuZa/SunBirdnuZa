@@ -35,6 +35,7 @@ use crate::recorder::{
 
 type Events = unsafe extern "C" fn(*const u8, usize) -> *const usize;
 type Receive = unsafe extern "C" fn(*const u8, usize) -> bool;
+type Taken = unsafe extern "C" fn(*mut u8, usize) -> usize;
 
 /// The words of one `{name_ptr, name_len, handler}` registry record.
 const RECORD: usize = 3;
@@ -56,8 +57,6 @@ pub enum Error {
    },
    #[error("{path}: {message}")]
    StandIn { path: PathBuf, message: String },
-   #[error("{0}")]
-   Calls(String),
    #[error("the runtime did not start: {0}")]
    Start(String),
    #[error("the plugin was still running after {SETTLE:?}")]
@@ -72,8 +71,6 @@ pub struct Paths {
    /// success word out of their code.
    pub stand_in: PathBuf,
    /// What `sigscan <binary> events` printed for the Discord build to play.
-   /// A `.commands` file beside it, what `sigscan <binary> commands` printed,
-   /// limits the libdiscord commands that build answers.
    pub events:   PathBuf,
    /// The folder of built `<name>.wasm` plugins.
    pub plugins:  PathBuf,
@@ -121,6 +118,7 @@ pub struct Session {
    name:    String,
    files:   PathBuf,
    receive: Receive,
+   taken:   Taken,
 }
 
 impl Session {
@@ -135,7 +133,7 @@ impl Session {
          })
       };
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
-      let (receive, registry) = gateway(&paths.stand_in, &names)?;
+      let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
       let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
       let home = files.join("sunbird");
@@ -150,11 +148,7 @@ impl Session {
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
-      RECORDER.run_as(host).map_err(Error::Calls)?;
-      let commands = paths.events.with_extension("commands");
-      if commands.is_file() {
-         RECORDER.pin_commands(&String::from_utf8_lossy(&read(&commands)?));
-      }
+      RECORDER.run_as(host);
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
@@ -169,11 +163,17 @@ impl Session {
          name: name.to_owned(),
          files,
          receive,
+         taken,
       };
       session.wait()?;
       // A plugin that is off by default starts only once the user turns it on.
       session.turn(true)?;
       Ok(session)
+   }
+
+   #[must_use]
+   pub fn name(&self) -> &str {
+      &self.name
    }
 
    /// Waits until the plugin has run as far as it can without new input.
@@ -205,6 +205,17 @@ impl Session {
       Ok(taken)
    }
 
+   /// The oldest payload Discord took and this has not returned yet, as the
+   /// plugin left it. `None` once there is none left.
+   #[must_use]
+   pub fn taken(&self) -> Option<String> {
+      let mut payload = vec![0; 1 << 16];
+      // SAFETY: the stand-in writes at most the length it is given.
+      let len = unsafe { (self.taken)(payload.as_mut_ptr(), payload.len()) };
+      payload.truncate(len);
+      String::from_utf8(payload).ok().filter(|payload| !payload.is_empty())
+   }
+
    /// Every platform call so far, one line each.
    #[must_use]
    pub fn trace(&self) -> Vec<String> {
@@ -224,8 +235,39 @@ impl Drop for Session {
    }
 }
 
+/// Loads the library at `path` for good.
+#[cfg(unix)]
+fn library(path: &CStr) -> Result<*mut c_void, String> {
+   // SAFETY: `path` is NUL-terminated, and the library stays loaded.
+   let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+   if handle.is_null() {
+      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
+      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
+      return Err(message.into_owned());
+   }
+   Ok(handle)
+}
+
+/// The stand-in is built for the hosts the plugin tests run on. On Windows
+/// the harness only drives a real client.
+#[cfg(not(unix))]
+fn library(_path: &CStr) -> Result<*mut c_void, String> {
+   Err("the stand-in does not load on this system".to_owned())
+}
+
+#[cfg(unix)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { libc::dlsym(library, name.as_ptr()) }
+}
+
+#[cfg(not(unix))]
+const fn exported(_library: *mut c_void, _name: &CStr) -> *mut c_void {
+   std::ptr::null_mut()
+}
+
 /// Loads the stand-in with one registry record per line of `names`.
-fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, GatewayRegistry), Error> {
+fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegistry), Error> {
    let failed = |message: String| {
       Error::StandIn {
          path: stand_in.to_owned(),
@@ -237,24 +279,18 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, GatewayRegistry), E
       .map_err(|err| failed(err.to_string()))?;
    let name =
       CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| failed(err.to_string()))?;
-   // SAFETY: `name` is a NUL-terminated path, and the library stays loaded.
-   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-   if handle.is_null() {
-      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
-      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
-      return Err(failed(message.into_owned()));
-   }
+   let handle = library(&name).map_err(failed)?;
    let symbol = |name: &CStr| {
-      // SAFETY: `handle` is a loaded library and `name` is NUL-terminated.
-      let symbol = unsafe { libc::dlsym(handle, name.as_ptr()) };
+      let symbol = exported(handle, name);
       (!symbol.is_null())
          .then_some(symbol)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))
    };
-   // SAFETY: the stand-in exports both symbols with these signatures.
-   let (receive, events) = unsafe {
+   // SAFETY: the stand-in exports these symbols with these signatures.
+   let (receive, taken, events) = unsafe {
       (
          std::mem::transmute::<*mut c_void, Receive>(symbol(c"stand_in_gateway_receive")?),
+         std::mem::transmute::<*mut c_void, Taken>(symbol(c"stand_in_gateway_taken")?),
          std::mem::transmute::<*mut c_void, Events>(symbol(c"stand_in_gateway_events")?),
       )
    };
@@ -276,5 +312,5 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, GatewayRegistry), E
          }
       })
       .collect();
-   Ok((receive, GatewayRegistry::from_entries(entries)))
+   Ok((receive, taken, GatewayRegistry::from_entries(entries)))
 }

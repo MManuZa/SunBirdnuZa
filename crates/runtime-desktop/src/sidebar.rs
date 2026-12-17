@@ -17,6 +17,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicU32,
          Ordering,
       },
    },
@@ -43,6 +44,9 @@ type CoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 const RAIL_BORDER: f32 = 1.0;
 
 static COLLAPSED: AtomicBool = AtomicBool::new(false);
+/// What the last publish added past the sidebar for the folder column, as
+/// `f32` bits.
+static PUBLISHED_EXTRA: AtomicU32 = AtomicU32::new(0);
 static WIDTH: OnceLock<WidthFn> = OnceLock::new();
 static COLUMN: OnceLock<WidthFn> = OnceLock::new();
 static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
@@ -59,6 +63,10 @@ thread_local! {
    /// Inside `column` or `publish`, whose width reads answer the rail while
    /// collapsed. The settings save reads the width outside them.
    static LAYOUT: Cell<bool> = const { Cell::new(false) };
+   /// Inside `publish`, whose width also covers the folder column, so the
+   /// views placed past the sidebar (the user panel, the chat, the inbox and
+   /// quest popouts) start past the column.
+   static PUBLISHING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Hooks the width getter, its two layout callers and the handle's gate from
@@ -92,6 +100,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.publish,
          publish_detour as *const () as usize,
       )
+      && found.publish_site.is_none_or(|site| hook_width_call(image, site))
       && match found.gate {
          HandleGate::Call { covered, site } => hook_covered(image, covered, site),
          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
@@ -131,13 +140,14 @@ fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
    }
 }
 
-/// Points `column`'s call of the width getter at [`column_width_detour`].
+/// Points a layout call of the width getter, `column`'s or the render's
+/// inlined `publish`'s, at [`column_width_detour`].
 fn hook_width_call(image: &Image<'static>, site: usize) -> bool {
    // SAFETY: runs from `prepare` before Discord's threads; the detour takes the
    // getter's exact arguments and calls the getter through `WIDTH`.
    match unsafe { image.hook_call(site, &[], column_width_detour as *const () as usize) } {
       Ok(_) => {
-         log::info!("channel sidebar: hooked the column's width call @ {site:#x}");
+         log::info!("channel sidebar: hooked a layout width call @ {site:#x}");
          true
       },
       Err(err) => {
@@ -201,16 +211,34 @@ pub fn ready() -> bool {
 }
 
 unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32 {
-   if COLLAPSED.load(Ordering::Acquire)
-      && LAYOUT.get()
-      && let Some(rail) = RAIL.get()
-   {
+   let rail = RAIL.get().map(|rail| {
       // SAFETY: the rail width reads only Discord's density setting.
-      return unsafe { rail() } + RAIL_BORDER;
+      move || unsafe { rail() }
+   });
+   let width = match rail {
+      Some(rail) if COLLAPSED.load(Ordering::Acquire) && LAYOUT.get() => rail() + RAIL_BORDER,
+      _ => {
+         let width = *WIDTH.wait();
+         // SAFETY: forwards the getter's own arguments.
+         unsafe { width(root, cx) }
+      },
+   };
+   if !PUBLISHING.get() {
+      return width;
    }
-   let width = *WIDTH.wait();
-   // SAFETY: forwards the getter's own arguments.
-   unsafe { width(root, cx) }
+   let extra = match rail {
+      // The folder column is as wide as the rail.
+      Some(rail) if crate::folder_column::spans() => rail(),
+      _ => 0.0,
+   };
+   PUBLISHED_EXTRA.store(extra.to_bits(), Ordering::Release);
+   width + extra
+}
+
+/// What the published width covers past the sidebar's own, which the channel
+/// list's rows leave out of theirs.
+pub fn published_extra() -> f32 {
+   f32::from_bits(PUBLISHED_EXTRA.load(Ordering::Acquire))
 }
 
 unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {
@@ -233,8 +261,10 @@ unsafe extern "C" fn column_width_detour(root: *const c_void, cx: *const c_void)
 unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, cx: *const c_void) {
    let publish = *PUBLISH.wait();
    let outer = LAYOUT.replace(true);
+   let publishing = PUBLISHING.replace(true);
    // SAFETY: forwards the publish's own arguments.
    unsafe { publish(root, target, cx) };
+   PUBLISHING.set(publishing);
    LAYOUT.set(outer);
 }
 

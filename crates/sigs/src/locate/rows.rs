@@ -39,8 +39,14 @@ use crate::{
 const MEMBER_ID: &[u8] = b"member-{}-{}";
 const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
+/// Discord's text style for member and author names, which `header::name_style`
+/// reads from the message header.
+const NAME_STYLE: u64 = 19;
 /// How many steps before a call its arguments are set.
 const NEAR: usize = 12;
+/// How far from formatting `member-{}-{}` a row loads the id, which 101557
+/// hashes into the element id first.
+const ID_REACH: usize = 32;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -111,6 +117,17 @@ pub enum Recipient {
    Props { child: usize },
 }
 
+/// The member list's other row renderer where [`MemberName::Calls`] rows are
+/// GPUI views: a row with no activity or status skips the view and builds a
+/// node, adding the name to its row with `(row, name) -> row`.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeRow {
+   pub add:   usize,
+   /// `[frame+id]` holds the member's user id at `add`.
+   pub frame: Frame,
+   pub id:    usize,
+}
+
 /// A function's steps with the registers before each.
 struct Code {
    steps: Vec<Step>,
@@ -168,22 +185,24 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
       .collect::<Vec<_>>();
    builders.sort_unstable();
-   let counts = builders
+   let mut counts = builders
       .chunk_by(|a, b| a == b)
       .map(|run| (run.len(), run[0]))
       .collect::<Vec<_>>();
+   // A style setter on 2.0.101321's Linux build takes the same slot in as many
+   // rows, and is called from many other places too, as 101557's element id
+   // hashing is.
+   let only_rows = |&(rows, builder): &(usize, usize)| {
+      ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
+   };
+   if counts.iter().any(only_rows) {
+      counts.retain(only_rows);
+   }
    let most = counts.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
-   let mut leaders = counts
+   let leaders = counts
       .into_iter()
       .filter(|&(rows, _)| rows == most && rows >= 2)
       .collect::<Vec<_>>();
-   // A style setter on 2.0.101321's Linux build takes the same slot in as many
-   // rows, and is called from many other places too.
-   if leaders.len() > 1 {
-      leaders.retain(|&(rows, builder)| {
-         ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
-      });
-   }
    let &[(_, builder)] = &leaders[..] else {
       return Err(format!(
          "member name builder matched {} times",
@@ -253,13 +272,14 @@ fn handed_id(
       })
       .map(|(at, _)| at)
       .collect::<Vec<_>>();
-   let formats = |at: usize| {
+   let within = |at: usize, reach: usize| {
       uses
          .iter()
-         .any(|&used| at + NEAR >= used && at <= used + NEAR)
+         .any(|&used| at + reach >= used && at <= used + reach)
    };
+   let formats = |at: usize| within(at, NEAR);
    let ids = (0..code.steps.len())
-      .filter(|&at| formats(at))
+      .filter(|&at| within(at, ID_REACH))
       .filter_map(|at| {
          let (_, base, offset) = load(&code.steps[at])?;
          code.stack(at, base, offset)
@@ -541,6 +561,132 @@ fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
       }
    });
    func.size() / 4 >= 100 && reads
+}
+
+/// Locates [`NodeRow`] in the function formatting `member-{}-{}` besides
+/// `view_row`.
+pub fn node_row(ix: &Index<'_>, view_row: usize) -> Found<NodeRow> {
+   let Isa::X86_64 { win64 } = ix.isa else {
+      return Err("node rows are located on x86 only".to_owned());
+   };
+   let anchors = ix.text(MEMBER_ID);
+   let rows = loaders(ix, &anchors)
+      .into_iter()
+      .filter(|func| func.start != view_row)
+      .collect::<Vec<_>>();
+   let [func] = rows[..] else {
+      return Err(format!("member node row matched {} times", rows.len()));
+   };
+   let code = Code::new(ix, func.flat_steps());
+   let id = node_row_id(ix.isa, &code, &anchors)?;
+   let add = node_row_add(ix.isa, &code)?;
+   if !hookable(ix, &code.steps[add]) {
+      return Err(format!("member node name add at {:#x} cannot be hooked", code.steps[add].at));
+   }
+   let (frame_reg, frame) = x86_frame(win64);
+   let Val::Stack(base) = code.regs[add][usize::from(frame_reg)] else {
+      return Err("member node row frame unknown at its name add".to_owned());
+   };
+   let id = usize::try_from(id - base).map_err(|_| "member node row id below its frame")?;
+   Ok(NodeRow {
+      add: code.steps[add].at,
+      frame,
+      id,
+   })
+}
+
+/// The frame slot of the id the node row formats `member-{}-{}` from: an
+/// 8-byte reload handed to the first call after the template, or stored next
+/// to it into an inlined formatter's arguments, after the previous call.
+fn node_row_id(isa: Isa, code: &Code, anchors: &[usize]) -> Found<isize> {
+   let template = code
+      .steps
+      .iter()
+      .position(|step| loaded(step).is_some_and(|target| anchors.contains(&target)))
+      .ok_or("member node row template load not found")?;
+   let calls = |at: &usize| callee(&code.steps[*at]).is_some();
+   let call = (template..code.steps.len())
+      .find(calls)
+      .ok_or("member node row formats nothing")?;
+   let near = template.saturating_sub(NEAR);
+   let start = (near..template).rfind(calls).map_or(near, |at| at + 1);
+   let handed = (0..6).filter_map(|n| isa.arg(n)).filter_map(|reg| {
+      let set = (start..call)
+         .rev()
+         .find(|&at| code.steps[at].writes & 1 << reg != 0)?;
+      let (loaded, base, offset) = load(&code.steps[set])?;
+      (loaded == reg).then(|| code.stack(set, base, offset)).flatten()
+   });
+   let stored = (start..call).filter_map(|at| {
+      let (value, ..) = store(&code.steps[at])?;
+      match code.regs[at][usize::from(value)] {
+         Val::Spilled { slot, bias: 0 } => Some(slot),
+         _ => None,
+      }
+   });
+   let mut slots = handed.chain(stored).collect::<Vec<_>>();
+   slots.sort_unstable();
+   slots.dedup();
+   match slots[..] {
+      [slot] => Ok(slot),
+      _ => Err(format!("member node row id matched {} slots", slots.len())),
+   }
+}
+
+/// The call adding the name node to its row: the node given the name's text
+/// style, followed through the calls returning it restyled, handed alone to
+/// a call as its second argument.
+fn node_row_add(isa: Isa, code: &Code) -> Found<usize> {
+   let (Some(first), Some(second)) = (isa.arg(0), isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let styled = (0..code.steps.len())
+      .filter(|&at| {
+         callee(&code.steps[at]).is_some()
+            && code.regs[at][usize::from(second)] == Val::Imm(NAME_STYLE)
+      })
+      .collect::<Vec<_>>();
+   let [styled] = styled[..] else {
+      return Err(format!("member node name style matched {} times", styled.len()));
+   };
+   let ret = isa.ret();
+   let mut holds = 1_u32 << ret;
+   let mut spills = Vec::<isize>::new();
+   for at in styled + 1..code.steps.len().min(styled + CHILD_REACH) {
+      let step = &code.steps[at];
+      let held = |reg: Reg| holds & 1 << reg != 0;
+      if callee(step).is_some() {
+         let returns = held(first);
+         if !returns && held(second) {
+            return Ok(at);
+         }
+         holds &= !isa.caller_saved();
+         if returns {
+            holds |= 1 << ret;
+         }
+         continue;
+      }
+      let alias = match step.op {
+         Op::Move { dst, src } if held(src) => Some(dst),
+         _ => {
+            if let Some((value, base, offset)) = store(step)
+               && held(value)
+            {
+               spills.extend(code.stack(at, base, offset));
+            }
+            load(step)
+               .filter(|&(_, base, offset)| {
+                  code.stack(at, base, offset).is_some_and(|slot| spills.contains(&slot))
+               })
+               .map(|(reg, ..)| reg)
+         },
+      };
+      holds &= !step.writes;
+      if let Some(dst) = alias {
+         holds |= 1 << dst;
+      }
+   }
+   Err("member node name add not found".to_owned())
 }
 
 struct DmRender<'ix> {
