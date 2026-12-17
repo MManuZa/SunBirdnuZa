@@ -984,8 +984,10 @@ fn launcher() -> Option<PathBuf> {
 fn set_autostart(mode: Autostart) -> Result<(), Error> {
    let command = match mode {
       Autostart::Disabled => None,
-      Autostart::Normal => Some(run_command(&installed_launcher()?, "")),
-      Autostart::Minimized => Some(run_command(&installed_launcher()?, " -- --start-minimized")),
+      Autostart::Normal => Some(run_command(&installed_launcher()?, " --launch")),
+      Autostart::Minimized => {
+         Some(run_command(&installed_launcher()?, " --launch -- --start-minimized"))
+      },
    };
    write_units(RUN_KEY, RUN_VALUE, command.as_deref())
 }
@@ -995,7 +997,10 @@ fn set_autostart(mode: Autostart) -> Result<(), Error> {
 /// is closed would open it without Sunbird. Registrations naming another exe,
 /// like the Electron client's, stay untouched.
 fn claim_links() -> Result<(), Error> {
-   let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
+   let command = format!(
+      "\"{}\" --launch -- --url -- \"%1\"",
+      installed_launcher()?.display()
+   );
    let phoenix = phoenix_exe()?;
    let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
    spawn_watch("discord links", watched, move || {
@@ -1026,7 +1031,12 @@ fn claim_startup() -> Result<(), Error> {
          } else if let Some(args) =
             lower.find(&phoenix).and_then(|at| command.get(at + phoenix.len()..))
          {
-            let rerouted = format!("\"{launcher}\"{}", args.trim_start_matches('"'));
+            let tail = args.trim_start_matches('"').trim();
+            let rerouted = if tail.is_empty() {
+               format!("\"{launcher}\" --launch")
+            } else {
+               format!("\"{launcher}\" --launch -- {tail}")
+            };
             write_value(RUN_KEY, &name, Some(&rerouted))?;
          }
       }

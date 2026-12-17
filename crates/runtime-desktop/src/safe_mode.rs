@@ -66,13 +66,18 @@ pub fn begin(home: &Path) {
       log::warn!("safe mode: plugins stay off this start ({streak} bad sessions in a row)");
       let _ = REASON.set(reason);
       phoenix_runtime::set_safe_mode(true);
+      // Reset the streak immediately so the next restart actually loads plugins
+      // again (as the safe-mode notice promises), even if restarted before 60s.
+      write_streak(0);
+   } else {
+      write_streak(streak.saturating_add(1));
    }
-   write_streak(streak.saturating_add(1));
    // SAFETY: `clean_exit` takes no locks and only writes a file.
    unsafe { atexit(clean_exit) };
+   let next_streak = if reason.is_some() { 0 } else { streak };
    let _ = std::thread::Builder::new()
       .name("sunbird-safe-mode".to_owned())
-      .spawn(move || watch(streak));
+      .spawn(move || watch(next_streak));
 }
 
 /// Why plugins are off this start, if they are.

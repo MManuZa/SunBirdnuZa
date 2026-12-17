@@ -322,6 +322,14 @@ mod windows {
       }
    }
 
+   /// Clears Sunbird's `unclean-starts` safe-mode streak after an intentional
+   /// restart via `TerminateProcess`, so running the installer never traps the
+   /// user in Safe Mode.
+   fn clear_safe_mode_streak(local: &Path, app: &Path) {
+      let data_dir = crate::discord::data_dir(local, app);
+      let _ = fs::remove_file(data_dir.join("sunbird").join("unclean-starts"));
+   }
+
    fn close_running(exe: &Path) {
       let mut open = running(exe);
       // Also close any Electron Discord running under the same channel root
@@ -415,6 +423,9 @@ mod windows {
          }
       }
       close_running(exe);
+      if force_restart {
+         clear_safe_mode_streak(local, app);
+      }
       set_restart_env(launcher, explicit_dll, no_runtime);
       let (process, pid) = launch(exe, app, dll, discord_args).context(
          "No se pudo iniciar Discord con el parche. Si un antivirus lo bloqueó, permite Sunbird e \
@@ -1409,9 +1420,9 @@ mod windows {
          Ok((strip_verbatim(canon), updated))
       };
 
-      // Silent direct launch from patched Discord shortcuts, startup, internal
-      // restart, or CLI scripts.
-      if launch_mode || quiet || waited_pid || explicit.is_some() {
+      // Silent direct launch from patched Discord shortcuts, startup, discord://
+      // protocol links, internal restart, or CLI scripts.
+      if launch_mode || quiet || waited_pid || explicit.is_some() || !discord_args.is_empty() {
          let (dll, updated) = resolve_dll()?;
          let launcher = if explicit.is_some() {
             &me

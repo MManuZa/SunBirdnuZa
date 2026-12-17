@@ -329,7 +329,15 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<S
    let args = stack_arity(ix, &list)
       .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
       .ok_or("overlay list render's arguments did not decode")?;
-   if entry_hookable(ix, thunk.start).is_ok() {
+   // From 2.0.101652 `WindowRoot::render` inlines the thunk and calls `list`
+   // directly, leaving the short thunk only on the call-popout window. Hook
+   // `list` filtered by `scope` whenever `window_root.rs` reaches `list`
+   // directly so main-window modals, banners and theme flushes still draw.
+   let root_calls_list = ix
+      .source("window_root.rs")
+      .into_iter()
+      .any(|func| func.calls().contains(&list.start));
+   if !root_calls_list && entry_hookable(ix, thunk.start).is_ok() {
       return Ok((thunk, args, None));
    }
    let scope = thunk_scope(ix, &thunk).ok_or("the main window overlay thunk sets no scope")?;
