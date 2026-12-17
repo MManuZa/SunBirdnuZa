@@ -1138,11 +1138,14 @@ pub enum PosterContext {
    },
    /// A `&dyn _` at `data`, its vtable in the next word, whose method at
    /// `method` returns the accessory context as a new `Rc<dyn _>` that
-   /// `drop(&mut rc)` releases (101321).
+   /// `drop(&mut rc)` releases (101321). When `drop_slow` is true, `drop` is
+   /// `Rc::drop_slow` (from inlined `Rc::drop`), so the caller must decrement
+   /// `strong` first and only invoke `drop` when it reaches zero.
    Shared {
-      data:   usize,
-      method: usize,
-      drop:   usize,
+      data:      usize,
+      method:    usize,
+      drop:      usize,
+      drop_slow: bool,
    },
 }
 
@@ -1206,10 +1209,12 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
       },
       VideoContext::Shared(context) => {
          let (data, method) = context_method(&builder_flow)?;
+         let drop = context_drop(ix, vtable, context)?;
          PosterContext::Shared {
             data,
             method,
-            drop: context_drop(ix, vtable, context)?,
+            drop,
+            drop_slow: is_rc_drop_slow(ix, drop),
          }
       },
    };
@@ -1613,9 +1618,62 @@ fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<PosterCompone
    if let Some(start) = found.into_iter().min_by_key(|&start| start.abs_diff(keyed)) {
       return Ok(PosterComponent::Str(start));
    }
+   if let Some(fallback) = keyed_fallback(ix, abi, keyed, element) {
+      return Ok(fallback);
+   }
    id_component(ix, abi, keyed, element)
       .map(|component| PosterComponent::Id { key, component })
       .or_else(|err| fallback_component(ix, abi, (keyed, key, element)).map_err(|_| err))
+}
+
+/// When `keyed` itself takes `(out, key, len, rc, vtable, &fallback)` and hands
+/// `&fallback` straight to `element`, whose boxed-node arm frees the 8-byte
+/// `Box<Node>` and writes its tag into `[out]`, `keyed` can be called directly
+/// with `PosterComponent::Fallback` (Windows 2.0.101652).
+fn keyed_fallback(
+   ix: &Index<'_>,
+   abi: Abi,
+   keyed: usize,
+   element: usize,
+) -> Option<PosterComponent> {
+   const FALLBACK: usize = 5;
+   let tag = boxed_node_tag(ix, abi, element)?;
+   let body = Body::at(ix, abi, keyed)?;
+   let passes_fallback = body
+      .flow(ix)
+      .calls
+      .iter()
+      .any(|c| c.target == Some(element) && c.int(1) == Some(Val::Arg(FALLBACK)));
+   passes_fallback.then_some(PosterComponent::Fallback {
+      component: keyed,
+      tag,
+      size:      POSTER_ELEMENT_CAP,
+   })
+}
+
+/// The discriminant of `element`'s boxed-node arm: a `dealloc(_, 8, 8)`
+/// followed within a few instructions by storing that tag at `[out + 0]`.
+fn boxed_node_tag(ix: &Index<'_>, abi: Abi, element: usize) -> Option<u64> {
+   let body = Body::at(ix, abi, element)?;
+   let flow = body.flow(ix);
+   let mut tags = Vec::new();
+   for call in &flow.calls {
+      if call.int(1) != Some(Val::Imm(8)) || call.int(2) != Some(Val::Imm(8)) {
+         continue;
+      }
+      if let Some(store) = flow.stores.iter().find(|s| {
+         s.index > call.index
+            && s.index <= call.index + 4
+            && s.base == Some(Val::Arg(0))
+            && s.offset == 0
+            && s.size == 8
+      }) {
+         tags.push(store.value);
+      }
+   }
+   tags.sort_unstable();
+   tags.dedup();
+   (tags.len() == 1).then(|| tags[0])
 }
 
 /// The keyed constructor's sibling that makes the key from its second and
@@ -1717,15 +1775,29 @@ fn id_component(ix: &Index<'_>, abi: Abi, keyed: usize, element: usize) -> Found
    found.sort_unstable();
    found.dedup();
    found.retain(|&start| {
-      Body::at(ix, abi, start).is_some_and(|body| {
-         body
-            .flow(ix)
-            .calls
-            .iter()
-            .any(|c| c.target == Some(element) && c.int(1) == Some(Val::Arg(NODE)))
-      })
+      ix.function(start)
+         .is_some_and(|func| returning_calls(func).len() == 1)
+         && Body::at(ix, abi, start).is_some_and(|body| {
+            body
+               .flow(ix)
+               .calls
+               .iter()
+               .any(|c| c.target == Some(element) && c.int(1) == Some(Val::Arg(NODE)))
+         })
    });
    only(found, "node component constructors")
+}
+
+/// Whether `drop` is `Rc::drop_slow` (caller already decremented `strong`)
+/// rather than `drop_in_place::<Rc<dyn _>>` (which decrements `[rc]` itself).
+fn is_rc_drop_slow(ix: &Index<'_>, drop: usize) -> bool {
+   let Some(code) = ix.function(drop).and_then(|func| decode(ix, func)) else {
+      return false;
+   };
+   !code.iter().any(|insn| {
+      matches!(insn.mnemonic(), Mnemonic::Dec | Mnemonic::Sub)
+         && insn.op0_kind() == OpKind::Memory
+   })
 }
 
 /// The closure's drop releases the component's accessory context with
@@ -1827,6 +1899,38 @@ fn copies_slice(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
    })
 }
 
+/// Whether `code` reads `reg` before writing it, which rules out functions
+/// taking a fourth argument when looking for a 3-arg `(out, ptr, len)` helper.
+fn reads_before_write(code: &[Instruction], reg: Register) -> bool {
+   let mut factory = iced_x86::InstructionInfoFactory::new();
+   for insn in code {
+      let info = factory.info(insn);
+      let mut read = false;
+      let mut written = false;
+      for used in info.used_registers() {
+         if used.register().full_register() != reg {
+            continue;
+         }
+         match used.access() {
+            iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead => read = true,
+            iced_x86::OpAccess::Write => written = true,
+            iced_x86::OpAccess::ReadWrite | iced_x86::OpAccess::ReadCondWrite => {
+               read = true;
+               written = true;
+            },
+            _ => {},
+         }
+      }
+      if read {
+         return true;
+      }
+      if written {
+         return false;
+      }
+   }
+   false
+}
+
 /// The lowest of the small `(out, ptr, len) -> out` functions that allocate
 /// `len` bytes with `alloc` and copy `ptr` into them, the constructor most
 /// callers inline.
@@ -1841,12 +1945,29 @@ fn inlined_string_constructor(ix: &Index<'_>, abi: Abi, alloc: usize) -> Option<
    found.sort_unstable();
    found.dedup();
    found.into_iter().find(|&start| {
-      copies_slice(ix, abi, start)
-         && Body::at(ix, abi, start).is_some_and(|body| {
-            body.flow(ix).calls.iter().any(|call| {
-               call.target == Some(alloc) && call.int(1) == Some(Val::Arg(2))
-            })
-         })
+      let Some(func) = ix.function(start) else {
+         return false;
+      };
+      if returning_calls(func).len() != 2 || locate::stack_arity(ix, &func).is_some() {
+         return false;
+      }
+      let Some(body) = Body::at(ix, abi, start) else {
+         return false;
+      };
+      if reads_before_write(&body.code, abi.reg(3)) {
+         return false;
+      }
+      let flow = body.flow(ix);
+      let copies = flow.calls.iter().any(|call| {
+         call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2))
+      });
+      let allocates_bytes = flow.calls.iter().any(|call| {
+         call.target == Some(alloc)
+            && call.int(1) == Some(Val::Arg(2))
+            && call.int(3).is_none_or(|v| v == Val::Imm(1))
+            && call.int(4).is_none_or(|v| v == Val::Imm(1))
+      });
+      copies && allocates_bytes
    })
 }
 

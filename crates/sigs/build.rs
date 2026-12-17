@@ -22,6 +22,9 @@ fn main() {
       collect(root, &mut files);
    }
    files.sort();
+   for path in &files {
+      println!("cargo:rerun-if-changed={}", path.display());
+   }
    let hash = files.iter().fold(0xCBF2_9CE4_8422_2325_u64, |hash, path| {
       let name = path
          .strip_prefix(&manifest)
@@ -40,6 +43,7 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
    for entry in entries.flatten() {
       let path = entry.path();
       if path.is_dir() {
+         println!("cargo:rerun-if-changed={}", path.display());
          collect(&path, files);
       } else if path.extension().is_some_and(|ext| ext == "rs") {
          files.push(path);

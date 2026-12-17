@@ -922,10 +922,35 @@ struct Star {
 impl Drop for Star {
    fn drop(&mut self) {
       if let Some(poster) = FOUND.get().and_then(|found| found.poster.as_ref()) {
-         let (PosterContext::Copied { drop, .. } | PosterContext::Shared { drop, .. }) =
-            poster.context;
-         // SAFETY: Discord's clone or provider filled the context in `new`.
-         unsafe { std::mem::transmute::<usize, ContextDropFn>(drop)(self.context.as_mut_ptr()) };
+         match poster.context {
+            PosterContext::Copied { drop, .. }
+            | PosterContext::Shared { drop, drop_slow: false, .. } => {
+               // SAFETY: Discord's clone or provider filled the context in `new`.
+               unsafe {
+                  std::mem::transmute::<usize, ContextDropFn>(drop)(self.context.as_mut_ptr());
+               }
+            },
+            PosterContext::Shared { drop, drop_slow: true, .. } => {
+               // SAFETY: `self.context` holds a live `Rc<dyn _>` returned by the
+               // provider (`[rc_box_ptr, vtable]`), whose strong count sits at
+               // `*rc_box_ptr`. Mirror `Rc::drop`: decrement strong first and
+               // call `Rc::drop_slow` only when this was the last strong ref.
+               unsafe {
+                  let rc = self.context.as_ptr().cast::<*mut usize>().read_unaligned();
+                  if !rc.is_null() {
+                     let strong = rc.read();
+                     if strong > 1 {
+                        rc.write(strong - 1);
+                     } else {
+                        rc.write(0);
+                        std::mem::transmute::<usize, ContextDropFn>(drop)(
+                           self.context.as_mut_ptr(),
+                        );
+                     }
+                  }
+               }
+            },
+         }
       }
    }
 }
