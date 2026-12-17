@@ -310,8 +310,25 @@ mod windows {
       Ok((dest, !matches))
    }
 
+   /// Clears Discord's crash-escalation `boot-state` / `handoff.toml` and sets
+   /// `launcher_settings.toml` to `distribution = "phoenix"`, so a prior forced
+   /// close never traps Discord in an Electron fallback loop.
+   fn ensure_phoenix_distribution(local: &Path, app: &Path) {
+      let data_dir = crate::discord::data_dir(local, app);
+      let _ = fs::remove_file(data_dir.join("boot-state"));
+      if let Some(root) = crate::channel::root(app) {
+         let _ = fs::remove_file(root.join("install-state").join("handoff.toml"));
+         let _ = fs::write(root.join("launcher_settings.toml"), "distribution = \"phoenix\"\n");
+      }
+   }
+
    fn close_running(exe: &Path) {
-      let open = running(exe);
+      let mut open = running(exe);
+      // Also close any Electron Discord running under the same channel root
+      // (e.g. `<root>\app-1.0.xxxx\Discord.exe`) so it does not compete with Phoenix.
+      if let Some(root) = exe.parent().and_then(crate::channel::root) {
+         open.extend(running_under_root(root, exe));
+      }
       if !open.is_empty() {
          for &(process, _) in &open {
             // SAFETY: opened with TERMINATE by `running`.
@@ -327,7 +344,52 @@ mod windows {
       }
    }
 
+   /// Any Electron `Discord*.exe` running inside `<root>\app-*`.
+   fn running_under_root(root: &Path, phoenix_exe: &Path) -> Vec<(Handle, u32)> {
+      let prefix = format!("{}\\app-", root.as_os_str().to_string_lossy().to_lowercase());
+      let phoenix_name = phoenix_exe.file_name().unwrap_or_default();
+      // SAFETY: a process snapshot of the whole system.
+      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
+      if snapshot as isize == -1 {
+         return Vec::new();
+      }
+      let mut entry = [0u64; 71];
+      entry[0] = 568;
+      let mut found = Vec::new();
+      // SAFETY: `entry` is a 568-byte `PROCESSENTRY32W` with its size set.
+      let mut more = unsafe { Process32FirstW(snapshot, entry.as_mut_ptr().cast()) } != 0;
+      while more {
+         let bytes: &[u8] = as_bytes(&entry);
+         let pid = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+         if entry_text(bytes, 44).eq_ignore_ascii_case(phoenix_name) {
+            // SAFETY: opens by pid, checked for null below.
+            let process = unsafe { OpenProcess(PROCESS_ACCESS, 0, pid) };
+            if !process.is_null() {
+               let mut path = [0u16; 1024];
+               let mut len = u32::try_from(path.len()).unwrap_or(1024);
+               // SAFETY: `path` holds `len` units.
+               let named = unsafe {
+                  QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len)
+               } != 0;
+               let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
+               if named && path.starts_with(&prefix) {
+                  found.push((process, pid));
+               } else {
+                  // SAFETY: opened above, closed once.
+                  unsafe { CloseHandle(process) };
+               }
+            }
+         }
+         // SAFETY: as above.
+         more = unsafe { Process32NextW(snapshot, entry.as_mut_ptr().cast()) } != 0;
+      }
+      // SAFETY: the snapshot is closed once.
+      unsafe { CloseHandle(snapshot) };
+      found
+   }
+
    fn inject_and_verify(
+      local: &Path,
       exe: &Path,
       app: &Path,
       dll: &Path,
@@ -337,6 +399,7 @@ mod windows {
       discord_args: &[OsString],
       force_restart: bool,
    ) -> misstep::Result<()> {
+      ensure_phoenix_distribution(local, app);
       let dll_name = dll.file_name().unwrap_or_default();
       if !force_restart {
          let open = running(exe);
@@ -1355,8 +1418,12 @@ mod windows {
          } else {
             &installed_launcher
          };
+         if launch_mode && explicit.is_none() {
+            let _ = crate::shortcuts::patch_discord(&app, &installed_launcher);
+         }
          let force_restart = explicit.is_some() || quiet || waited_pid || no_runtime || updated;
          return inject_and_verify(
+            &local,
             &exe,
             &app,
             &dll,
@@ -1416,6 +1483,7 @@ mod windows {
             let count = crate::shortcuts::patch_discord(&app, &installed_launcher).unwrap_or(0);
             set_startup_run(&installed_launcher);
             inject_and_verify(
+               &local,
                &exe,
                &app,
                &active_dll,
@@ -1435,7 +1503,7 @@ mod windows {
          Choice::Picked(1) => {
             close_running(&exe);
             let (dll, _) = resolve_dll()?;
-            inject_and_verify(&exe, &app, &dll, &me, None, no_runtime, &discord_args, true)?;
+            inject_and_verify(&local, &exe, &app, &dll, &me, None, no_runtime, &discord_args, true)?;
             inform(&format!(
                "Discord Phoenix ({ver}) se parcheó e inició con éxito.\n\nRuta: {}",
                app.display()
