@@ -2402,21 +2402,41 @@ pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
 pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const STUB: usize = 64;
 
-   let page = ix
+   if let Ok(page) = ix
       .literal(b"desktop_access_gate_blocked")
-      .one("access gate page")?;
-   let reads = page
-      .calls()
-      .windows(2)
-      .filter_map(|pair| {
-         let stub = ix.func(pair[0]).ok()?;
-         (stub.size() <= STUB && stub.calls().first() == Some(&pair[1]))
-            .then(|| ix.func(pair[1]).ok())
-            .flatten()
+      .one("access gate page")
+   {
+      let reads = page
+         .calls()
+         .windows(2)
+         .filter_map(|pair| {
+            let stub = ix.func(pair[0]).ok()?;
+            (stub.size() <= STUB && stub.calls().first() == Some(&pair[1]))
+               .then(|| ix.func(pair[1]).ok())
+               .flatten()
+         })
+         .collect::<Vec<Func<'ix>>>();
+
+      return crate::one("access gate read", &reads).or_else(|_| gate_read_by_cmp(ix, &page));
+   }
+
+   // From 2.0.101989 the blocked page no longer loads `desktop_access_gate_blocked`;
+   // find the single `ClientAccessGate` reader whose callers test its result
+   // against 2 (`NoGate`).
+   let mut candidates = ix
+      .literal(b"ClientAccessGate")
+      .callers()
+      .into_iter()
+      .filter(|func| {
+         func
+            .callers()
+            .into_iter()
+            .any(|caller| gate_read_by_cmp(ix, &caller).is_ok_and(|read| read.start == func.start))
       })
       .collect::<Vec<Func<'ix>>>();
-
-   crate::one("access gate read", &reads).or_else(|_| gate_read_by_cmp(ix, &page))
+   candidates.sort_unstable_by_key(|func| func.start);
+   candidates.dedup_by_key(|func| func.start);
+   crate::one("access gate read", &candidates)
 }
 
 /// The gate read where the `access(..) != 2` test is inlined into the page:
@@ -2427,6 +2447,14 @@ pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
 fn gate_read_by_cmp<'ix>(ix: &'ix Index<'ix>, page: &Func<'ix>) -> Found<Func<'ix>> {
    let ret = ix.isa.ret();
    let steps = page.steps();
+   let is_nop = |step: &Step| {
+      #[cfg(desktop_locators)]
+      if matches!(step.native, Native::X86(iced_x86::Mnemonic::Nop)) {
+         return true;
+      }
+      let _ = step;
+      false
+   };
    let mut reads = steps
       .iter()
       .enumerate()
@@ -2434,10 +2462,11 @@ fn gate_read_by_cmp<'ix>(ix: &'ix Index<'ix>, page: &Func<'ix>) -> Found<Func<'i
          let Op::Call(target) = step.op else {
             return None;
          };
-         let next = steps.get(at + 1)?;
+         let mut after = steps[at + 1..].iter().filter(|s| !is_nop(s));
+         let next = after.next()?;
          let tested = match zero_extend(next) {
             Some((dst, src)) if src == ret => {
-               matches!(steps.get(at + 2)?.op, Op::Cmp { reg, value: 2 } if reg == dst)
+               matches!(after.next()?.op, Op::Cmp { reg, value: 2 } if reg == dst)
             },
             _ => matches!(next.op, Op::Cmp { reg, value: 2 } if reg == ret),
          };

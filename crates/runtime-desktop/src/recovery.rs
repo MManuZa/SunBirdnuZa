@@ -9,13 +9,9 @@
 use std::{
    collections::BTreeMap,
    path::Path,
-   sync::{
-      Mutex,
-      PoisonError,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
+   sync::atomic::{
+      AtomicBool,
+      Ordering,
    },
 };
 
@@ -192,35 +188,27 @@ pub fn refresh_launcher() {
 }
 
 /// Replaces the installed launcher when the site lists a different one.
-/// True when it did. A development build's launcher is left alone.
-pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
-   // The background check and recovery may both get here, and they share the
-   // temporary file names.
-   static ONE: Mutex<()> = Mutex::new(());
-   let Some(&expected) = crcs.get(LAUNCHER) else {
-      return Ok(false);
-   };
-   let Some(loader) = managed::managed() else {
-      return Ok(false);
-   };
-   let home = loader
-      .parent()
-      .ok_or("the loader path has no parent directory")?;
-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
-   let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-   replace_launcher(home, &launcher, expected)
+/// Disabled on SunBirdnuZa so upstream releases never overwrite the custom
+/// embedded-DLL launcher.
+pub fn update_launcher(_crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
+   Ok(false)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[expect(dead_code, reason = "auto-update launcher replacement disabled on SunBirdnuZa")]
 const LAUNCHER: &str = "sunbird-windows-x86_64.exe";
 #[cfg(all(windows, target_arch = "aarch64"))]
+#[expect(dead_code, reason = "auto-update launcher replacement disabled on SunBirdnuZa")]
 const LAUNCHER: &str = "sunbird-windows-aarch64.exe";
 #[cfg(target_os = "linux")]
+#[expect(dead_code, reason = "auto-update launcher replacement disabled on SunBirdnuZa")]
 const LAUNCHER: &str = "sunbird-linux.sh";
 #[cfg(target_os = "macos")]
+#[expect(dead_code, reason = "auto-update launcher replacement disabled on SunBirdnuZa")]
 const LAUNCHER: &str = "sunbird-macos.sh";
 
 #[cfg(windows)]
+#[expect(dead_code, reason = "auto-update launcher replacement disabled on SunBirdnuZa")]
 fn replace_launcher(_home: &Path, launcher: &Path, expected: u32) -> Result<bool, String> {
    let have =
       std::fs::read(launcher).map_err(|err| format!("read {}: {err}", launcher.display()))?;

@@ -1540,7 +1540,13 @@ impl Platform for Desktop {
             phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
          }
       }
-      std::thread::spawn(discord_version::check);
+      // Automatic Sunbird and Discord-pin update checks are disabled on
+      // SunBirdnuZa so upstream assets.sunbird.tools never overwrites this
+      // build or shows stale version-pin banners.
+      const AUTO_UPDATE_CHECKS: bool = false;
+      if AUTO_UPDATE_CHECKS {
+         std::thread::spawn(discord_version::check);
+      }
       match phoenix_ui_desktop::claim_links() {
          Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
          Err(err) => log::info!("discord links stay with Discord: {err}"),
@@ -1552,11 +1558,13 @@ impl Platform for Desktop {
       // Read before an update this start installs replaces what it compares.
       let _ = managed::applied();
       let config = config::load();
-      if config.auto_update {
+      if AUTO_UPDATE_CHECKS && config.auto_update {
          std::thread::spawn(|| {
             phoenix_runtime::update::check_and_notify();
             recovery::refresh_launcher();
          });
+      } else {
+         log::info!("auto-update: disabled");
       }
       if !health::snapshot().critical_failures().is_empty() {
          recovery::start();

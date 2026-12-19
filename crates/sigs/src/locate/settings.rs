@@ -356,7 +356,11 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
 
    let func = ix
       .literal(b"privacy-loading")
-      .one("settings page loading ids load")?;
+      .one("settings page loading ids load")
+      .or_else(|_| {
+         ix.literal(b"accessibility-loading")
+            .one("settings page loading ids load")
+      })?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
@@ -1620,7 +1624,9 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 /// `0xFFFFFFFF` as the niche encoding of `Ok(())`.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
-   const REPEATS: usize = 50;
+   // 50+ repeats on older builds; 2.0.101989 factors several branches into a
+   // table, leaving 34 direct calls to the shared helper.
+   const REPEATS: usize = 25;
 
    let mut found = Vec::new();
    for pool in [ix.source("ops/settings.rs"), ix.literal(b"text_and_images.")] {

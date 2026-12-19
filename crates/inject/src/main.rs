@@ -2042,16 +2042,16 @@ mod windows {
    }
 
    /// Whether `launcher.conf`, which Sunbird's settings write into its home
-   /// (`crates/runtime-desktop/src/config.rs`), leaves updates on.
+   /// (`crates/runtime-desktop/src/config.rs`), turns updates on.
    fn auto_update(local: &Path, app: &Path) -> bool {
-      fs::read_to_string(conf_path(local, app)).map_or(true, |text| auto_update_in(&text))
+      fs::read_to_string(conf_path(local, app)).is_ok_and(|text| auto_update_in(&text))
    }
 
    fn auto_update_in(conf: &str) -> bool {
-      !conf.lines().any(|line| {
+      conf.lines().any(|line| {
          line
             .split_once('=')
-            .is_some_and(|(key, value)| key.trim() == "auto_update" && value.trim() == "false")
+            .is_some_and(|(key, value)| key.trim() == "auto_update" && value.trim() == "true")
       })
    }
 
@@ -2375,7 +2375,7 @@ mod windows {
 
       #[test]
       fn reads_auto_update_from_launcher_conf() {
-         assert!(super::auto_update_in(""));
+         assert!(!super::auto_update_in(""));
          assert!(super::auto_update_in("onboarded=true\nauto_update=true\n"));
          assert!(!super::auto_update_in(
             "onboarded=true\nauto_start=true\nauto_update=false\n"

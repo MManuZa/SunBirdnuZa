@@ -34,7 +34,7 @@ use crate::{
 const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
 
 /// GPUI's `Svg` element builders.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SvgBuilders {
    /// `svg()`: `(sret, &caller_location) -> Svg`.
    pub new:       usize,
@@ -54,13 +54,6 @@ pub struct SvgBuilders {
 /// and `into_any` the last call writing the function's own return slot. A
 /// style setter on the way loads the style box from the `Svg` it takes.
 pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
-   /// How many calls after `path` a style setter comes.
-   const SETTERS: usize = 6;
-   const HEAD: usize = 16;
-   let isa = ix.isa;
-   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
    let mut draws = ix
       .text(BUNDLED_SVG)
       .into_iter()
@@ -68,7 +61,29 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .filter_map(|(site, _)| Some((ix.function(site)?, site)))
       .collect::<Vec<_>>();
    draws.dedup_by_key(|(func, _)| func.start);
-   let (func, load) = one("bundled SVG draw", &draws)?;
+   if draws.len() == 1 {
+      let (func, load) = draws[0];
+      return svg_builders_in(ix, func, load);
+   }
+   let mut found = Vec::new();
+   for (func, load) in draws {
+      if let Ok(builders) = svg_builders_in(ix, func, load)
+         && !found.contains(&builders)
+      {
+         found.push(builders);
+      }
+   }
+   one("bundled SVG draw", &found)
+}
+
+fn svg_builders_in(ix: &Index<'_>, func: Func<'_>, load: usize) -> Found<SvgBuilders> {
+   /// How many calls after `path` a style setter comes.
+   const SETTERS: usize = 6;
+   const HEAD: usize = 16;
+   let isa = ix.isa;
+   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
+      return Err("no argument registers".to_owned());
+   };
    // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
    // so a stub can be the first call after the path load.
    let steps = func.flat_steps();

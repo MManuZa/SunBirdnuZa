@@ -209,13 +209,23 @@ fn channel_list_heights_f32(ix: &Index<'_>) -> Found<ChannelListHeights> {
       .read(case_addr, cat_literal.saturating_sub(case_addr))
       .ok_or_else(|| "missing section-category case code".to_owned())?;
    let imul_at = one("section-category imul 0xD8", &IMUL_D8_RCX.find_in(case_slice))?;
-   // Look back before `imul` for `49 8B 86 <off32>` (`mov rax,[r14+channels]`)
-   // and after `imul` for `48 8B 94 08 <id32>` (`mov rdx,[rax+rcx+channel_id]`).
+   // Look back before `imul` for `mov rax,[reg+channels]` and `mov rdx,[reg+channels+8]`
+   // (`r14` on older builds, `r15` on 2.0.101989) and after `imul` for
+   // `48 8B 94 08 <id32>` (`mov rdx,[rax+rcx+channel_id]`).
    const MOV_RAX_R14: Pattern = Pattern::new("49 8B 86 ?? ?? ?? ??");
    const MOV_RDX_R14: Pattern = Pattern::new("49 8B 96 ?? ?? ?? ??");
+   const MOV_RAX_R15: Pattern = Pattern::new("49 8B 87 ?? ?? ?? ??");
+   const MOV_RDX_R15: Pattern = Pattern::new("49 8B 97 ?? ?? ?? ??");
    const MOV_ID_AFTER: Pattern = Pattern::new("48 8B 94 08 ?? ?? ?? ??");
-   let ptr_at = one("section-category channels ptr", &MOV_RAX_R14.find_in(&case_slice[..imul_at]))?;
-   let len_at = one("section-category channels len", &MOV_RDX_R14.find_in(&case_slice[..imul_at]))?;
+   let pre_imul = &case_slice[..imul_at];
+   let mut ptr_hits = MOV_RAX_R14.find_in(pre_imul);
+   let mut len_hits = MOV_RDX_R14.find_in(pre_imul);
+   if ptr_hits.is_empty() && len_hits.is_empty() {
+      ptr_hits = MOV_RAX_R15.find_in(pre_imul);
+      len_hits = MOV_RDX_R15.find_in(pre_imul);
+   }
+   let ptr_at = one("section-category channels ptr", &ptr_hits)?;
+   let len_at = one("section-category channels len", &len_hits)?;
    let channels = u32_off(case_slice, ptr_at + 3).ok_or("invalid channels ptr offset")?;
    let channels_len = u32_off(case_slice, len_at + 3).ok_or("invalid channels len offset")?;
    if channels_len != channels + 8 {
@@ -535,6 +545,7 @@ pub fn channel_row_conversions(
 
    let renderer = adapter.callers().one("channel list row builder")?;
    let mut sites = Vec::new();
+   let mut all_any = true;
    for caller in renderer.callers() {
       let calls = caller.flat_steps().into_iter().filter_map(|step| match step.op {
          Op::Call(callee) => Some((step.at, callee)),
@@ -546,18 +557,21 @@ pub fn channel_row_conversions(
             let [(render_site, render), (convert_site, convert)] = pair else {
                return None;
             };
-            (*render == renderer.start && *convert == into_any)
-               .then_some((*render_site, *convert_site))
+            (*render == renderer.start
+               && (*convert == into_any || is_any_element_move(ix, *convert)))
+               .then_some(((*render_site, *convert_site), *convert != into_any))
          })
          .collect::<Vec<_>>();
-      sites.push(one("channel row conversion", &pairs)?);
+      let (pair, returns_any) = one("channel row conversion", &pairs)?;
+      all_any &= returns_any;
+      sites.push(pair);
    }
    if sites.is_empty() {
       return Err("channel list row builder has no conversion callers".to_owned());
    }
    Ok(ChannelRowConversions {
       render: renderer.start,
-      returns_any: false,
+      returns_any: all_any,
       sites,
    })
 }

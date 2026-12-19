@@ -949,6 +949,25 @@ fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
    }
    next_callees.sort_unstable();
    next_callees.dedup();
+   if next_callees.is_empty() {
+      // 2.0.101989 syncs gpui-component's Theme tokens by direct offset instead
+      // of looking up "shadow-low", while still calling sync_theme right after
+      // every App::set_global::<ManaTheme> across all theme setters.
+      let mut counts = std::collections::BTreeMap::<usize, usize>::new();
+      for caller in func.callers() {
+         let mut seen = Vec::new();
+         for pair in caller.calls().windows(2) {
+            if pair[0] == set_global && !seen.contains(&pair[1]) {
+               seen.push(pair[1]);
+               *counts.entry(pair[1]).or_default() += 1;
+            }
+         }
+      }
+      next_callees = counts
+         .into_iter()
+         .filter_map(|(callee, count)| (count >= 2).then_some(callee))
+         .collect();
+   }
    one("ManaTheme sync_theme", &next_callees)
 }
 

@@ -168,16 +168,35 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          .map(|at| (at, steps[at].op))
    };
    // Whether `reg` holds the address of one of the frame's locals, which
-   // arm64 forms in two adds past 4 KB.
-   let local = |steps: &[Step], reg: Reg| {
-      let mut steps = steps;
-      loop {
-         match last_write(steps, reg) {
+   // arm64 forms in two adds past 4 KB, or Win64 copies from a callee-saved
+   // register loaded with `lea` before an intervening `memcpy` (2.0.101989).
+   let callee_saved = |reg: Reg| {
+      matches!(
+         (isa, reg),
+         (Isa::X86_64 { win64: true }, 3 | 5 | 6 | 7 | 12..=15)
+            | (Isa::X86_64 { win64: false }, 3 | 5 | 12..=15)
+            | (Isa::Aarch64, 19..=29)
+      )
+   };
+   let local = |at: usize, setup: &[Step], reg: Reg| {
+      let mut slice = setup;
+      let mut reg = reg;
+      for _ in 0..8 {
+         match last_write(slice, reg) {
             Some((_, Op::Offset { base, .. })) if frames.contains(&Some(base)) => return true,
-            Some((at, Op::Offset { base, .. })) if base == reg => steps = &steps[..at],
+            Some((pos, Op::Offset { base, .. })) if base == reg => slice = &slice[..pos],
+            Some((_, Op::Move { src, .. })) if callee_saved(src) => {
+               slice = &steps[..at];
+               reg = src;
+            },
+            Some((pos, Op::Move { src, .. })) => {
+               slice = &slice[..pos];
+               reg = src;
+            },
             _ => return false,
          }
       }
+      false
    };
    let sites = steps
       .iter()
@@ -187,8 +206,8 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          matches!(call.op, Op::Call(_))
             && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
             && held[at]
-            && local(setup, div_reg)
-            && local(setup, rc_reg)
+            && local(at, setup, div_reg)
+            && local(at, setup, rc_reg)
       })
       .filter_map(|(_, call)| {
          match call.op {
