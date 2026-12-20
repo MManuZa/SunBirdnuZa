@@ -92,6 +92,116 @@ mod windows {
    #[link(name = "kernel32")]
    unsafe extern "system" {
       fn GetCurrentThreadId() -> u32;
+      fn AddVectoredExceptionHandler(
+         first: u32,
+         handler: unsafe extern "system" fn(*const ExceptionPointers) -> i32,
+      ) -> *mut c_void;
+      fn RtlCaptureStackBackTrace(
+         frames_to_skip: u32,
+         frames_to_capture: u32,
+         back_trace: *mut *mut c_void,
+         back_trace_hash: *mut u32,
+      ) -> u16;
+      fn GetModuleHandleExW(
+         flags: u32,
+         module_name: *const u16,
+         module: *mut *mut c_void,
+      ) -> i32;
+      fn GetModuleFileNameW(module: *mut c_void, filename: *mut u16, size: u32) -> u32;
+   }
+
+   #[repr(C)]
+   struct ExceptionRecord {
+      code:   u32,
+      flags:  u32,
+      next:   *const c_void,
+      addr:   *const c_void,
+      nparam: u32,
+      _pad:   u32,
+      info:   [usize; 15],
+   }
+
+   #[repr(C)]
+   struct ExceptionPointers {
+      record:  *const ExceptionRecord,
+      context: *const u8,
+   }
+
+   fn format_addr(addr: usize) -> String {
+      const FROM_ADDR_UNCHANGED: u32 = 0x4 | 0x2;
+      let mut hmod: *mut c_void = std::ptr::null_mut();
+      // SAFETY: Win32 query on an arbitrary code pointer; returns 0 if not in a module.
+      let ok = unsafe {
+         GetModuleHandleExW(FROM_ADDR_UNCHANGED, addr as *const u16, &raw mut hmod) != 0
+      };
+      if !ok || hmod.is_null() {
+         return format!("{addr:#x}");
+      }
+      let mut buf = [0u16; 260];
+      // SAFETY: `hmod` is a valid module handle from `GetModuleHandleExW`.
+      let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), 260) } as usize;
+      let full = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+      let name = full.rsplit(['\\', '/']).next().unwrap_or("?");
+      let rva = addr.saturating_sub(hmod as usize);
+      format!("{name}+{rva:#x}")
+   }
+
+   unsafe extern "system" fn crash_veh(ptrs: *const ExceptionPointers) -> i32 {
+      use std::sync::atomic::{
+         AtomicBool,
+         Ordering,
+      };
+      static LOGGED: AtomicBool = AtomicBool::new(false);
+      if ptrs.is_null() {
+         return 0;
+      }
+      // SAFETY: Windows passes valid `EXCEPTION_POINTERS`.
+      let rec = unsafe { &*(*ptrs).record };
+      let fatal = matches!(
+         rec.code,
+         0xC000_0005 | 0xC000_041D | 0xC000_001D | 0xC000_00FD | 0xC000_0409
+      );
+      if !fatal || LOGGED.swap(true, Ordering::AcqRel) {
+         return 0;
+      }
+      let mut out = format!(
+         "exception={:#010x} addr={} info0={:#x} info1={:#x}\n",
+         rec.code,
+         format_addr(rec.addr as usize),
+         rec.info[0],
+         rec.info[1],
+      );
+      #[cfg(target_arch = "x86_64")]
+      // SAFETY: `context` points to an x86-64 `CONTEXT` (>= 0x100 bytes).
+      unsafe {
+         let ctx = (*ptrs).context;
+         if !ctx.is_null() {
+            let reg = |off: usize| ctx.add(off).cast::<usize>().read_unaligned();
+            use std::fmt::Write as _;
+            let _ = writeln!(
+               out,
+               "rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} rsp={:#x} rbp={:#x} rip={}",
+               reg(0x80),
+               reg(0x88),
+               reg(0xB8),
+               reg(0xC0),
+               reg(0x98),
+               reg(0xA0),
+               format_addr(reg(0xF8)),
+            );
+         }
+      }
+      let mut frames = [std::ptr::null_mut::<c_void>(); 32];
+      // SAFETY: captures up to 32 stack return addresses.
+      let count = unsafe { RtlCaptureStackBackTrace(0, 32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+      for (i, frame) in frames.iter().take(count).enumerate() {
+         use std::fmt::Write as _;
+         let _ = writeln!(out, "  #{i:02} {}", format_addr(*frame as usize));
+      }
+      if let Some(state) = phoenix_runtime::state() {
+         let _ = std::fs::write(state.home.join("last-crash.txt"), out);
+      }
+      0
    }
 
    #[link(name = "user32")]
@@ -138,7 +248,13 @@ mod windows {
          phoenix_runtime::TapModifiers { ctrl, shift }
       }
 
-      fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
+      fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {
+         // SAFETY: `crash_veh` is a valid vectored exception handler that only
+         // returns `EXCEPTION_CONTINUE_SEARCH` (0).
+         unsafe {
+            AddVectoredExceptionHandler(1, crash_veh);
+         }
+      }
 
       fn force_redraw(validation_offset: usize) {
          let target = (std::process::id(), validation_offset);
